@@ -1,0 +1,26 @@
+name = "pixel-watch-recorder-test"
+main = "src/index.ts"
+compatibility_date = "2026-03-01"
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+ASR_PROVIDER = "mock"
+LLM_PROVIDER = "mock"
+REQUIRE_CLOUDFLARE_ACCESS = "false"
+PUBLIC_BASE_URL = "https://memory.example.com"
+AUDIO_SIGNING_SECRET = "test-signing-secret-123456"
+BOOTSTRAP_WATCH_TOKEN = "pwr_test_bootstrap_watch_token_001"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "pixel-watch-recorder-db"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+[[r2_buckets]]
+binding = "AUDIO_BUCKET"
+bucket_name = "pixel-watch-recorder-audio"
+
+[[kv_namespaces]]
+binding = "OAUTH_KV"
+id = "00000000000000000000000000000000"

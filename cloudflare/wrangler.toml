@@ -1,0 +1,65 @@
+name = "pixel-watch-recorder"
+main = "src/index.ts"
+compatibility_date = "2026-03-01"
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+# ASR provider: "openrouter" (default: ElevenLabs Scribe v2 or Deepgram Nova-3 — both accept native .m4a + EN+ZH + diarize)
+ASR_PROVIDER = "openrouter"
+# LLM provider: "openrouter" (default: Gemini 4 Hydrogen), "anthropic" (Claude), or "openai" (GPT-4o)
+LLM_PROVIDER = "openrouter"
+OPENROUTER_ASR_MODEL = "elevenlabs/scribe-v2"
+OPENROUTER_LLM_MODEL = "google/gemini-4-hydrogen"
+ANTHROPIC_MODEL = "claude-sonnet-4-20250514"
+OPENAI_LLM_MODEL = "gpt-4o-mini"
+OPENAI_ASR_MODEL = "gpt-4o-transcribe-diarize"
+DEEPGRAM_MODEL = "nova-3"
+# Set to "true" in production behind Cloudflare Access so only authenticated owner requests reach PWA/OAuth authorize
+REQUIRE_CLOUDFLARE_ACCESS = "false"
+# Public origin used for signed audio playback URLs & OAuth metadata (override in production)
+PUBLIC_BASE_URL = "https://pixel-watch-recorder.7-pt-wang.workers.dev"
+# Local timezone used for daily date boundaries and relative due-date resolution
+DEFAULT_TIMEZONE = "America/Los_Angeles"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "pixel-watch-recorder-db"
+database_id = "87533150-25ce-4228-b3c3-6043b3bd6357"
+migrations_dir = "migrations"
+
+[[r2_buckets]]
+binding = "AUDIO_BUCKET"
+bucket_name = "pixel-watch-recorder-audio"
+
+[[kv_namespaces]]
+binding = "OAUTH_KV"
+id = "3072645027d54aa0a1872b3240b151b0"
+
+[[vectorize]]
+binding = "VECTORIZE"
+index_name = "pixel-watch-recorder-vectors"
+
+[ai]
+binding = "AI"
+
+[[workflows]]
+name = "process-recording-session"
+binding = "SESSION_WORKFLOW"
+class_name = "ProcessRecordingSessionWorkflow"
+
+[assets]
+directory = "../web/dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = [
+  "/v1/*",
+  "/api/*",
+  "/mcp",
+  "/mcp/*",
+  "/authorize",
+  "/authorize/*",
+  "/token",
+  "/register",
+  "/.well-known/*",
+  "/health"
+]

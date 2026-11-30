@@ -1,0 +1,32 @@
+# Node / JS
+node_modules/
+dist/
+.wrangler/
+.dev.vars
+.env
+.env.*
+openrouter-sk.txt
+*-sk.txt
+test-audio/
+*.log
+
+# Android / Gradle / Wear OS
+.gradle/
+.kotlin/
+build/
+local.properties
+watch/.gradle/
+watch/build/
+watch/app/build/
+watch/local.properties
+watch/.idea/
+*.iml
+*.apk
+*.aab
+*.jks
+*.keystore
+
+# OS / Editor
+.DS_Store
+.vscode/
+*.swp

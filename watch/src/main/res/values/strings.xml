@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">Watch Recorder</string>
+    <string name="tile_label">Voice Recorder</string>
+    <string name="complication_label">Voice Recorder</string>
+    <string name="consent_title">Recording Notice (WA)</string>
+    <string name="consent_body">Washington law (RCW 9.73.030) generally requires all-party consent before recording private conversations. Not legal advice. Use Solo mode for private voice memos.</string>
+</resources>

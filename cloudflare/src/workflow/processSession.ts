@@ -1,0 +1,535 @@
+import {
+  WorkflowEntrypoint,
+  type WorkflowEvent,
+  type WorkflowStep,
+} from "cloudflare:workers";
+import type {
+  ChunkRow,
+  Env,
+  LlmProvider,
+  SessionRow,
+  SessionWorkflowParams,
+  TranscriptionProvider,
+  UtteranceRow,
+} from "../types";
+import { getAudioSigningSecret } from "../lib/auth";
+import { buildSignedAudioUrl } from "../lib/crypto";
+import { embedTexts } from "../lib/search";
+import { deleteSessionAudio } from "../lib/storage";
+import {
+  buildTranscriptWindows,
+  normalizeForFts,
+  safeJsonParse,
+} from "../lib/text";
+import { getConfiguredTimezone } from "../lib/time";
+import { createLlmProvider } from "../providers/llm";
+import {
+  createTranscriptionProvider,
+  inferLanguagesFromText,
+} from "../providers/transcription";
+
+export interface StepRunner {
+  do<T>(name: string, fn: () => Promise<T>): Promise<T>;
+}
+
+const directStepRunner: StepRunner = {
+  async do<T>(_name: string, fn: () => Promise<T>): Promise<T> {
+    return fn();
+  },
+};
+
+export interface PipelineOverrides {
+  transcriptionProvider?: TranscriptionProvider;
+  llmProvider?: LlmProvider;
+}
+
+/**
+ * Core durable session processing pipeline:
+ * 1. Per-chunk BYOK ASR + Diarization (offset by chunk_start_ms, no ffmpeg needed)
+ * 2. Persist utterances, speakers, and CJK-normalized FTS5 index
+ * 3. BYOK LLM title, structured summary, decisions, action items & boundary speaker reconciliation
+ * 4. Workers AI bge-m3 embeddings -> Cloudflare Vectorize
+ * 5. Optional auto-delete raw R2 audio chunks if user enabled Bee Privacy Mode
+ */
+export async function runSessionPipeline(
+  env: Env,
+  params: SessionWorkflowParams,
+  step: StepRunner = directStepRunner,
+  overrides: PipelineOverrides = {}
+): Promise<{
+  sessionId: string;
+  utteranceCount: number;
+  actionItemCount: number;
+  audioAutoDeleted: boolean;
+}> {
+  const { sessionId, reSummarizeOnly = false } = params;
+
+  try {
+    const context = await step.do("load-session-context", async () => {
+      const session = await env.DB.prepare(
+        `SELECT * FROM sessions WHERE id = ?`
+      )
+        .bind(sessionId)
+        .first<SessionRow>();
+      if (!session) {
+        throw new Error(`Session not found: ${sessionId}`);
+      }
+
+      const chunksRes = await env.DB.prepare(
+        `SELECT * FROM chunks WHERE session_id = ? ORDER BY seq ASC`
+      )
+        .bind(sessionId)
+        .all<ChunkRow>();
+
+      const settingsRes = await env.DB.prepare(
+        `SELECT key, value FROM settings WHERE key IN ('auto_delete_audio', 'custom_vocabulary', 'default_template')`
+      ).all<{ key: string; value: string }>();
+
+      const settingsMap = new Map(
+        settingsRes.results.map((r) => [r.key, r.value])
+      );
+
+      return {
+        session,
+        chunks: chunksRes.results,
+        autoDeleteAudio: settingsMap.get("auto_delete_audio") === "true",
+        customVocabulary: safeJsonParse<string[]>(
+          settingsMap.get("custom_vocabulary"),
+          []
+        ),
+        template:
+          params.template ||
+          session.template ||
+          settingsMap.get("default_template") ||
+          "meeting",
+      };
+    });
+
+    const detectedLanguages = new Set<string>(
+      safeJsonParse<string[]>(context.session.language_tags, [])
+    );
+
+    if (!reSummarizeOnly) {
+      await step.do("mark-transcribing", async () => {
+        await env.DB.prepare(
+          `UPDATE sessions SET status = 'transcribing', error_message = NULL, updated_at = ? WHERE id = ?`
+        )
+          .bind(new Date().toISOString(), sessionId)
+          .run();
+      });
+
+      const asr =
+        overrides.transcriptionProvider ?? createTranscriptionProvider(env);
+      let trailingContext = "";
+      let cumulativeOffsetMs = 0;
+
+      for (const chunk of context.chunks) {
+        const effectiveChunkStartMs =
+          chunk.chunk_start_ms > 0 || chunk.seq === 0
+            ? chunk.chunk_start_ms
+            : cumulativeOffsetMs;
+        cumulativeOffsetMs =
+          effectiveChunkStartMs + Math.max(0, chunk.duration_ms || 0);
+
+        const chunkResult = await step.do(
+          `transcribe-chunk-${chunk.seq}`,
+          async () => {
+            const obj = await env.AUDIO_BUCKET.get(chunk.r2_key);
+            if (!obj) {
+              throw new Error(
+                `R2 audio object missing for session=${sessionId} seq=${chunk.seq} key=${chunk.r2_key}`
+              );
+            }
+            const audioBytes = await obj.arrayBuffer();
+
+            const baseUrl = env.PUBLIC_BASE_URL || "";
+            const signedAudioUrl = baseUrl.startsWith("https://")
+              ? await buildSignedAudioUrl(
+                  baseUrl,
+                  getAudioSigningSecret(env),
+                  sessionId,
+                  chunk.seq,
+                  900
+                )
+              : undefined;
+
+            const result = await asr.transcribe({
+              audioBytes,
+              contentType: chunk.content_type || "audio/mp4",
+              filename: `chunk_${String(chunk.seq).padStart(4, "0")}.m4a`,
+              signedAudioUrl,
+              customVocabulary: context.customVocabulary,
+              previousContext: trailingContext || undefined,
+            });
+
+            // Replace any prior utterances for this chunk idempotently
+            const oldRows = await env.DB.prepare(
+              `SELECT id FROM utterances WHERE session_id = ? AND chunk_seq = ?`
+            )
+              .bind(sessionId, chunk.seq)
+              .all<{ id: number }>();
+
+            if (oldRows.results.length > 0) {
+              await env.DB.batch([
+                ...oldRows.results.map((r) =>
+                  env.DB.prepare(
+                    `DELETE FROM utterances_fts WHERE utterance_id = ?`
+                  ).bind(r.id)
+                ),
+                env.DB.prepare(
+                  `DELETE FROM utterances WHERE session_id = ? AND chunk_seq = ?`
+                ).bind(sessionId, chunk.seq),
+              ]);
+            }
+
+            const seenSpeakers = new Map<string, string>();
+            let lastText = "";
+
+            for (const seg of result.segments) {
+              const globalStartMs = effectiveChunkStartMs + seg.startMs;
+              const globalEndMs = effectiveChunkStartMs + seg.endMs;
+              // Namespace speaker IDs on chunks > 0 when multi-chunk so reconciliation can map cleanly
+              const speakerId =
+                chunk.seq === 0
+                  ? seg.speakerId
+                  : `chunk${chunk.seq}_${seg.speakerId}`;
+              const speakerLabel = seg.speakerLabel;
+              seenSpeakers.set(speakerId, speakerLabel);
+
+              const inserted = await env.DB.prepare(
+                `INSERT INTO utterances (
+                   session_id, chunk_seq, chunk_offset_ms, start_ms, end_ms,
+                   speaker_id, speaker_label, text, language, confidence
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+              )
+                .bind(
+                  sessionId,
+                  chunk.seq,
+                  seg.startMs,
+                  globalStartMs,
+                  globalEndMs,
+                  speakerId,
+                  speakerLabel,
+                  seg.text,
+                  seg.language ?? null,
+                  seg.confidence ?? null
+                )
+                .run();
+
+              const utteranceId = Number(inserted.meta.last_row_id);
+              await env.DB.prepare(
+                `INSERT INTO utterances_fts (indexed_text, speaker_label, session_id, utterance_id, start_ms)
+                 VALUES (?, ?, ?, ?, ?)`
+              )
+                .bind(
+                  normalizeForFts(seg.text),
+                  speakerLabel,
+                  sessionId,
+                  utteranceId,
+                  globalStartMs
+                )
+                .run();
+
+              lastText = seg.text;
+            }
+
+            for (const [speakerId, displayName] of seenSpeakers.entries()) {
+              await env.DB.prepare(
+                `INSERT OR IGNORE INTO speakers (session_id, speaker_id, display_name) VALUES (?, ?, ?)`
+              )
+                .bind(sessionId, speakerId, displayName)
+                .run();
+            }
+
+            await env.DB.prepare(
+              `UPDATE chunks SET status = 'transcribed' WHERE session_id = ? AND seq = ?`
+            )
+              .bind(sessionId, chunk.seq)
+              .run();
+
+            return {
+              detectedLanguages: result.detectedLanguages,
+              trailingText: lastText,
+            };
+          }
+        );
+
+        for (const lang of chunkResult.detectedLanguages) {
+          detectedLanguages.add(lang);
+        }
+        if (chunkResult.trailingText) {
+          trailingContext = chunkResult.trailingText;
+        }
+      }
+    }
+
+    // Step: Summarize + reconcile cross-chunk speakers
+    const summaryInfo = await step.do("summarize-session", async () => {
+      await env.DB.prepare(
+        `UPDATE sessions SET status = 'summarizing', template = ?, updated_at = ? WHERE id = ?`
+      )
+        .bind(context.template, new Date().toISOString(), sessionId)
+        .run();
+
+      const [utterancesRes, speakersRes] = await Promise.all([
+        env.DB.prepare(
+          `SELECT * FROM utterances WHERE session_id = ? ORDER BY start_ms ASC, id ASC`
+        )
+          .bind(sessionId)
+          .all<UtteranceRow>(),
+        env.DB.prepare(
+          `SELECT speaker_id, display_name FROM speakers WHERE session_id = ?`
+        )
+          .bind(sessionId)
+          .all<{ speaker_id: string; display_name: string }>(),
+      ]);
+
+      const utterances = utterancesRes.results;
+      const inferredLangs = inferLanguagesFromText(
+        utterances.map((u) => u.text).join(" ")
+      );
+      for (const l of inferredLangs) detectedLanguages.add(l);
+
+      const llm = overrides.llmProvider ?? createLlmProvider(env);
+      const summary = await llm.summarize({
+        transcriptLines: utterances.map((u) => ({
+          startMs: u.start_ms,
+          speakerId: u.speaker_id,
+          speakerLabel: u.speaker_label,
+          text: u.text,
+          chunkSeq: u.chunk_seq,
+        })),
+        template: context.template,
+        consentMode: context.session.consent_mode,
+        recordedAt: context.session.recorded_at,
+        timeZone: getConfiguredTimezone(env.DEFAULT_TIMEZONE),
+        existingSpeakers: speakersRes.results.map((s) => ({
+          speakerId: s.speaker_id,
+          displayName: s.display_name,
+        })),
+      });
+
+      for (const l of summary.languageTags) detectedLanguages.add(l);
+
+      // Apply cross-chunk speaker reconciliation if the LLM mapped chunkN_speaker_X -> speaker_Y
+      const speakerDisplayMap = new Map(
+        speakersRes.results.map((s) => [s.speaker_id, s.display_name])
+      );
+      if (summary.speakerReconciliation) {
+        for (const [fromId, toId] of Object.entries(
+          summary.speakerReconciliation
+        )) {
+          if (fromId === toId) continue;
+          const targetLabel =
+            speakerDisplayMap.get(toId) ??
+            (toId.startsWith("speaker_")
+              ? `Speaker ${Number(toId.replace("speaker_", "")) + 1}`
+              : toId);
+          await env.DB.batch([
+            env.DB.prepare(
+              `UPDATE utterances SET speaker_id = ?, speaker_label = ?
+               WHERE session_id = ? AND speaker_id = ?`
+            ).bind(toId, targetLabel, sessionId, fromId),
+            env.DB.prepare(
+              `DELETE FROM speakers WHERE session_id = ? AND speaker_id = ?`
+            ).bind(sessionId, fromId),
+          ]);
+        }
+      }
+
+      const now = new Date().toISOString();
+      await env.DB.prepare(
+        `INSERT INTO summaries (session_id, template, overview, key_points, decisions, raw_markdown, model, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(session_id) DO UPDATE SET
+           template = excluded.template,
+           overview = excluded.overview,
+           key_points = excluded.key_points,
+           decisions = excluded.decisions,
+           model = excluded.model,
+           updated_at = excluded.updated_at`
+      )
+        .bind(
+          sessionId,
+          context.template,
+          summary.overview,
+          JSON.stringify(summary.keyPoints),
+          JSON.stringify(summary.decisions),
+          "",
+          summary.model,
+          now,
+          now
+        )
+        .run();
+
+      // Replace open auto-extracted action items on re-summarize while preserving user-completed ones
+      await env.DB.prepare(
+        `DELETE FROM action_items WHERE session_id = ? AND status = 'open'`
+      )
+        .bind(sessionId)
+        .run();
+
+      for (const item of summary.actionItems) {
+        await env.DB.prepare(
+          `INSERT INTO action_items (id, session_id, title, assignee, due_date, status, source_start_ms, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?)`
+        )
+          .bind(
+            crypto.randomUUID(),
+            sessionId,
+            item.title,
+            item.assignee ?? null,
+            item.dueDate ?? null,
+            item.sourceStartMs ?? null,
+            now,
+            now
+          )
+          .run();
+      }
+
+      const totalDurationMs =
+        context.chunks.reduce((acc, c) => acc + c.duration_ms, 0) ||
+        utterances.reduce((max, u) => Math.max(max, u.end_ms), 0);
+
+      await env.DB.prepare(
+        `UPDATE sessions
+         SET title = ?, language_tags = ?, duration_ms = ?, updated_at = ?
+         WHERE id = ?`
+      )
+        .bind(
+          summary.title,
+          JSON.stringify(Array.from(detectedLanguages)),
+          totalDurationMs,
+          now,
+          sessionId
+        )
+        .run();
+
+      return {
+        utteranceCount: utterances.length,
+        actionItemCount: summary.actionItems.length,
+      };
+    });
+
+    // Step: Build overlapping windows + Workers AI bge-m3 -> Vectorize
+    if (!reSummarizeOnly) {
+      await step.do("index-vectors", async () => {
+        const utterancesRes = await env.DB.prepare(
+          `SELECT start_ms, end_ms, speaker_label, text
+           FROM utterances WHERE session_id = ? ORDER BY start_ms ASC, id ASC`
+        )
+          .bind(sessionId)
+          .all<{
+            start_ms: number;
+            end_ms: number;
+            speaker_label: string;
+            text: string;
+          }>();
+
+        const windows = buildTranscriptWindows(
+          sessionId,
+          utterancesRes.results
+        );
+
+        // Clean prior vector_chunks for idempotent reprocessing
+        const oldVecs = await env.DB.prepare(
+          `SELECT id FROM vector_chunks WHERE session_id = ?`
+        )
+          .bind(sessionId)
+          .all<{ id: string }>();
+
+        if (oldVecs.results.length > 0 && env.VECTORIZE) {
+          try {
+            await env.VECTORIZE.deleteByIds(oldVecs.results.map((v) => v.id));
+          } catch (err) {
+            console.warn("Vectorize cleanup warning:", err);
+          }
+        }
+        await env.DB.prepare(`DELETE FROM vector_chunks WHERE session_id = ?`)
+          .bind(sessionId)
+          .run();
+
+        if (windows.length === 0) return;
+
+        await env.DB.batch(
+          windows.map((w) =>
+            env.DB.prepare(
+              `INSERT OR REPLACE INTO vector_chunks (id, session_id, start_ms, end_ms, text)
+               VALUES (?, ?, ?, ?, ?)`
+            ).bind(w.id, w.sessionId, w.startMs, w.endMs, w.text)
+          )
+        );
+
+        if (env.VECTORIZE && env.AI) {
+          const embeddings = await embedTexts(
+            env,
+            windows.map((w) => w.text)
+          );
+          if (embeddings && embeddings.length === windows.length) {
+            await env.VECTORIZE.upsert(
+              windows.map((w, idx) => ({
+                id: w.id,
+                values: embeddings[idx],
+                metadata: {
+                  sessionId: w.sessionId,
+                  startMs: w.startMs,
+                  endMs: w.endMs,
+                },
+              }))
+            );
+          }
+        }
+      });
+    }
+
+    // Step: Mark session ready + optional R2 audio auto-delete (Bee Privacy Mode)
+    const audioAutoDeleted = await step.do("finalize-and-retention", async () => {
+      await env.DB.prepare(
+        `UPDATE sessions SET status = 'ready', error_message = NULL, updated_at = ? WHERE id = ?`
+      )
+        .bind(new Date().toISOString(), sessionId)
+        .run();
+
+      if (context.autoDeleteAudio && !reSummarizeOnly) {
+        await deleteSessionAudio(env, sessionId);
+        return true;
+      }
+      return false;
+    });
+
+    return {
+      sessionId,
+      utteranceCount: summaryInfo.utteranceCount,
+      actionItemCount: summaryInfo.actionItemCount,
+      audioAutoDeleted,
+    };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    await env.DB.prepare(
+      `UPDATE sessions SET status = 'error', error_message = ?, updated_at = ? WHERE id = ?`
+    )
+      .bind(message.slice(0, 1000), new Date().toISOString(), sessionId)
+      .run();
+    throw err;
+  }
+}
+
+export class ProcessRecordingSessionWorkflow extends WorkflowEntrypoint<
+  Env,
+  SessionWorkflowParams
+> {
+  async run(
+    event: WorkflowEvent<SessionWorkflowParams>,
+    step: WorkflowStep
+  ): Promise<void> {
+    const runner: StepRunner = {
+      do: <T>(name: string, fn: () => Promise<T>): Promise<T> =>
+        step.do(
+          name,
+          { retries: { limit: 3, delay: "5 seconds", backoff: "exponential" } },
+          fn as () => Promise<Rpc.Serializable<T>>
+        ) as Promise<T>,
+    };
+    await runSessionPipeline(this.env, event.payload, runner);
+  }
+}

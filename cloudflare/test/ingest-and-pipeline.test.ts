@@ -1,0 +1,543 @@
+import { env } from "cloudflare:test";
+import { beforeEach, describe, expect, it } from "vitest";
+import worker from "../src/index";
+import { sha256Hex } from "../src/lib/crypto";
+import { hybridSearch } from "../src/lib/search";
+import { runSessionPipeline } from "../src/workflow/processSession";
+import type {
+  Env,
+  LlmProvider,
+  TranscriptionProvider,
+} from "../src/types";
+import { createInMemoryVectorEnv, resetDatabase } from "./helpers";
+
+const typedEnv = env as unknown as Env;
+
+function makeExecutionCtx() {
+  const pending: Promise<unknown>[] = [];
+  const ctx = {
+    waitUntil(p: Promise<unknown>) {
+      pending.push(p);
+    },
+    passThroughOnException() {},
+  } as unknown as ExecutionContext;
+  return {
+    ctx,
+    flush: () => Promise.all(pending),
+  };
+}
+
+describe("Chunk ingest, Workflow pipeline, EN+ZH hybrid search, and retention", () => {
+  beforeEach(async () => {
+    await resetDatabase(typedEnv);
+  });
+
+  it("rejects unauthorized uploads and SHA-256 mismatches without writing R2/D1", async () => {
+    const payload = new TextEncoder().encode("fake-aac-audio-chunk-0");
+    const wrongSha = "0".repeat(64);
+    const { ctx } = makeExecutionCtx();
+
+    // Missing token -> 401
+    const unauthRes = await worker.fetch(
+      new Request("https://memory.example.com/v1/sessions/session-0001/chunks/0", {
+        method: "PUT",
+        headers: { "X-Chunk-SHA256": wrongSha },
+        body: payload,
+      }),
+      typedEnv,
+      ctx
+    );
+    expect(unauthRes.status).toBe(401);
+
+    // Valid token, mismatched SHA-256 -> 400
+    const badShaRes = await worker.fetch(
+      new Request("https://memory.example.com/v1/sessions/session-0001/chunks/0", {
+        method: "PUT",
+        headers: {
+          Authorization: `Bearer ${typedEnv.BOOTSTRAP_WATCH_TOKEN}`,
+          "X-Chunk-SHA256": wrongSha,
+          "Content-Type": "audio/mp4",
+        },
+        body: payload,
+      }),
+      typedEnv,
+      ctx
+    );
+    expect(badShaRes.status).toBe(400);
+    const errJson = (await badShaRes.json()) as { error: string };
+    expect(errJson.error).toBe("sha256_mismatch");
+
+    // Verify nothing was persisted to R2 or D1
+    const r2Obj = await typedEnv.AUDIO_BUCKET.get("audio/session-0001/0000.m4a");
+    expect(r2Obj).toBeNull();
+    const dbRow = await typedEnv.DB.prepare("SELECT id FROM sessions WHERE id = ?")
+      .bind("session-0001")
+      .first();
+    expect(dbRow).toBeNull();
+  });
+
+  it("supports watch token creation/revocation and enforces upload-only scope", async () => {
+    const { ctx } = makeExecutionCtx();
+
+    // Create a revocable watch token via owner API
+    const createRes = await worker.fetch(
+      new Request("https://memory.example.com/api/tokens", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "Pixel Watch 5 LTE" }),
+      }),
+      typedEnv,
+      ctx
+    );
+    expect(createRes.status).toBe(201);
+    const created = (await createRes.json()) as {
+      id: string;
+      token: string;
+      scope: string;
+    };
+    expect(created.scope).toBe("ingest:write");
+    expect(created.token.startsWith("pwr_")).toBe(true);
+
+    // Watch token CANNOT read /mcp (OAuth 2.1 required) -> 401
+    const mcpRes = await worker.fetch(
+      new Request("https://memory.example.com/mcp", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${created.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      }),
+      typedEnv,
+      ctx
+    );
+    expect(mcpRes.status).toBe(401);
+
+    // Watch token CANNOT bypass Cloudflare Access on /api/sessions when enabled
+    const lockedEnv: Env = { ...typedEnv, REQUIRE_CLOUDFLARE_ACCESS: "true" };
+    const apiRes = await worker.fetch(
+      new Request("https://memory.example.com/api/sessions", {
+        headers: { Authorization: `Bearer ${created.token}` },
+      }),
+      lockedEnv,
+      ctx
+    );
+    expect(apiRes.status).toBe(401);
+
+    // Watch token CAN upload a valid chunk
+    const bytes = new TextEncoder().encode("watch-token-chunk-data");
+    const sha = await sha256Hex(bytes);
+    const uploadRes = await worker.fetch(
+      new Request("https://memory.example.com/v1/sessions/sess-tok-01/chunks/0", {
+        method: "PUT",
+        headers: {
+          Authorization: `Bearer ${created.token}`,
+          "X-Chunk-SHA256": sha,
+          "X-Chunk-Start-Ms": "0",
+          "X-Chunk-Duration-Ms": "5000",
+          "X-Session-Final": "false",
+        },
+        body: bytes,
+      }),
+      typedEnv,
+      ctx
+    );
+    expect(uploadRes.status).toBe(200);
+
+    // Revoke token -> subsequent upload fails with 401
+    await worker.fetch(
+      new Request(`https://memory.example.com/api/tokens/${created.id}`, {
+        method: "DELETE",
+      }),
+      typedEnv,
+      ctx
+    );
+
+    const revokedRes = await worker.fetch(
+      new Request("https://memory.example.com/v1/sessions/sess-tok-01/chunks/1", {
+        method: "PUT",
+        headers: {
+          Authorization: `Bearer ${created.token}`,
+          "X-Chunk-SHA256": sha,
+        },
+        body: bytes,
+      }),
+      typedEnv,
+      ctx
+    );
+    expect(revokedRes.status).toBe(401);
+  });
+
+  it("handles retry idempotency, SHA-256 conflicts, and out-of-order chunk arrival", async () => {
+    const chunk0 = new TextEncoder().encode("chunk-zero-bytes");
+    const chunk1 = new TextEncoder().encode("chunk-one-bytes");
+    const sha0 = await sha256Hex(chunk0);
+    const sha1 = await sha256Hex(chunk1);
+    const { ctx, flush } = makeExecutionCtx();
+
+    // Chunk 1 arrives FIRST with X-Session-Final: true (simulating LTE retry reorder)
+    const res1 = await worker.fetch(
+      new Request("https://memory.example.com/v1/sessions/sess-ooo-01/chunks/1", {
+        method: "PUT",
+        headers: {
+          Authorization: `Bearer ${typedEnv.BOOTSTRAP_WATCH_TOKEN}`,
+          "X-Chunk-SHA256": sha1,
+          "X-Chunk-Start-Ms": "900000",
+          "X-Chunk-Duration-Ms": "120000",
+          "X-Session-Final": "true",
+          "X-Consent-Mode": "conversation",
+        },
+        body: chunk1,
+      }),
+      typedEnv,
+      ctx
+    );
+    expect(res1.status).toBe(200);
+    const body1 = (await res1.json()) as { workflowTriggered: boolean };
+    // Must NOT trigger workflow yet because chunk 0 is missing!
+    expect(body1.workflowTriggered).toBe(false);
+
+    // Idempotent retry of chunk 1 with same SHA-256 -> 200 idempotent: true
+    const retryRes = await worker.fetch(
+      new Request("https://memory.example.com/v1/sessions/sess-ooo-01/chunks/1", {
+        method: "PUT",
+        headers: {
+          Authorization: `Bearer ${typedEnv.BOOTSTRAP_WATCH_TOKEN}`,
+          "X-Chunk-SHA256": sha1,
+          "X-Session-Final": "true",
+        },
+        body: chunk1,
+      }),
+      typedEnv,
+      ctx
+    );
+    expect(retryRes.status).toBe(200);
+    const retryBody = (await retryRes.json()) as { idempotent: boolean };
+    expect(retryBody.idempotent).toBe(true);
+
+    // Conflicting SHA-256 for existing seq 1 -> 409
+    const conflictBytes = new TextEncoder().encode("different-payload");
+    const conflictSha = await sha256Hex(conflictBytes);
+    const conflictRes = await worker.fetch(
+      new Request("https://memory.example.com/v1/sessions/sess-ooo-01/chunks/1", {
+        method: "PUT",
+        headers: {
+          Authorization: `Bearer ${typedEnv.BOOTSTRAP_WATCH_TOKEN}`,
+          "X-Chunk-SHA256": conflictSha,
+        },
+        body: conflictBytes,
+      }),
+      typedEnv,
+      ctx
+    );
+    expect(conflictRes.status).toBe(409);
+
+    // Now chunk 0 arrives -> workflow triggers and processes both chunks!
+    const res0 = await worker.fetch(
+      new Request("https://memory.example.com/v1/sessions/sess-ooo-01/chunks/0", {
+        method: "PUT",
+        headers: {
+          Authorization: `Bearer ${typedEnv.BOOTSTRAP_WATCH_TOKEN}`,
+          "X-Chunk-SHA256": sha0,
+          "X-Chunk-Start-Ms": "0",
+          "X-Chunk-Duration-Ms": "900000",
+          "X-Session-Final": "false",
+        },
+        body: chunk0,
+      }),
+      typedEnv,
+      ctx
+    );
+    expect(res0.status).toBe(200);
+    const body0 = (await res0.json()) as { workflowTriggered: boolean };
+    expect(body0.workflowTriggered).toBe(true);
+
+    await flush();
+
+    // Verify session is ready and utterances from chunk 1 are offset by 900,000 ms
+    const detailRes = await worker.fetch(
+      new Request("https://memory.example.com/api/sessions/sess-ooo-01"),
+      typedEnv,
+      ctx
+    );
+    expect(detailRes.status).toBe(200);
+    const detail = (await detailRes.json()) as {
+      session: { status: string; durationMs: number };
+      utterances: Array<{ chunkSeq: number; startMs: number }>;
+      chunks: Array<{ seq: number; audioUrl: string | null }>;
+    };
+    expect(detail.session.status).toBe("ready");
+    expect(detail.session.durationMs).toBe(1020000);
+    expect(detail.utterances.some((u) => u.chunkSeq === 1 && u.startMs >= 900000)).toBe(true);
+
+    // Verify signed audio URL serves bytes and supports Range requests (206)
+    const audioUrl = detail.chunks[0].audioUrl!;
+    expect(audioUrl).toContain("/v1/sessions/sess-ooo-01/audio/0");
+    const rangeRes = await worker.fetch(
+      new Request(audioUrl, { headers: { Range: "bytes=0-4" } }),
+      typedEnv,
+      ctx
+    );
+    expect(rangeRes.status).toBe(206);
+    expect(await rangeRes.text()).toBe("chunk");
+
+    // Tampered signature -> 403
+    const badSigRes = await worker.fetch(
+      new Request(`${audioUrl.slice(0, -4)}dead`),
+      typedEnv,
+      ctx
+    );
+    expect(badSigRes.status).toBe(403);
+  });
+
+  it("processes EN, ZH, and EN+ZH code-switching with hybrid FTS5+Vectorize RRF search, speaker rename, and export", async () => {
+    const { env: vecEnv, storedVectors } = createInMemoryVectorEnv(typedEnv);
+    const { ctx } = makeExecutionCtx();
+
+    // Seed a 2-chunk session in R2 + D1
+    const c0 = new TextEncoder().encode("chunk0-en-zh");
+    const c1 = new TextEncoder().encode("chunk1-en-zh");
+    await vecEnv.AUDIO_BUCKET.put("audio/sess-bilingual-01/0000.m4a", c0);
+    await vecEnv.AUDIO_BUCKET.put("audio/sess-bilingual-01/0001.m4a", c1);
+    const now = "2026-11-29T10:00:00.000Z";
+    await vecEnv.DB.batch([
+      vecEnv.DB.prepare(
+        `INSERT INTO sessions (id, title, status, consent_mode, source, template, total_chunks, recorded_at, created_at, updated_at)
+         VALUES ('sess-bilingual-01', 'Untitled', 'uploading', 'conversation', 'watch', 'meeting', 2, ?, ?, ?)`
+      ).bind(now, now, now),
+      vecEnv.DB.prepare(
+        `INSERT INTO chunks (session_id, seq, r2_key, sha256, size_bytes, content_type, chunk_start_ms, duration_ms, status, created_at)
+         VALUES ('sess-bilingual-01', 0, 'audio/sess-bilingual-01/0000.m4a', ?, ?, 'audio/mp4', 0, 900000, 'uploaded', ?)`
+      ).bind(await sha256Hex(c0), c0.byteLength, now),
+      vecEnv.DB.prepare(
+        `INSERT INTO chunks (session_id, seq, r2_key, sha256, size_bytes, content_type, chunk_start_ms, duration_ms, status, created_at)
+         VALUES ('sess-bilingual-01', 1, 'audio/sess-bilingual-01/0001.m4a', ?, ?, 'audio/mp4', 900000, 300000, 'uploaded', ?)`
+      ).bind(await sha256Hex(c1), c1.byteLength, now),
+    ]);
+
+    let callIdx = 0;
+    const customAsr: TranscriptionProvider = {
+      name: "test-bilingual-asr",
+      async transcribe() {
+        if (callIdx++ === 0) {
+          return {
+            provider: "test",
+            detectedLanguages: ["en", "zh"],
+            segments: [
+              {
+                speakerId: "speaker_0",
+                speakerLabel: "Speaker 1",
+                startMs: 1000,
+                endMs: 6000,
+                text: "Let's check the Pixel Watch 5 battery budget for 2-hour LTE recordings.",
+                language: "en",
+              },
+              {
+                speakerId: "speaker_1",
+                speakerLabel: "Speaker 2",
+                startMs: 7000,
+                endMs: 13000,
+                text: "好的，我们今晚整理一下会议纪要，顺便确认 Q4 预算和 Cloudflare OAuth 回调地址。",
+                language: "zh",
+              },
+            ],
+          };
+        }
+        return {
+          provider: "test",
+          detectedLanguages: ["en", "zh"],
+          segments: [
+            {
+              speakerId: "speaker_0",
+              speakerLabel: "Speaker 1",
+              startMs: 2000,
+              endMs: 8000,
+              text: "下周二一起去吃晚饭，顺便 review Remote MCP 的测试结果。",
+              language: "zh",
+            },
+          ],
+        };
+      },
+    };
+
+    const customLlm: LlmProvider = {
+      name: "test-bilingual-llm",
+      async summarize() {
+        return {
+          title: "Pixel Watch 5 续航与 MCP 评审",
+          languageTags: ["en", "zh"],
+          overview: "Discussed Pixel Watch 5 battery life, Q4 budget, and Cloudflare Remote MCP OAuth setup.",
+          keyPoints: [
+            "Keep recording offline in 15-min AAC chunks to save LTE battery",
+            "Verify EN+ZH hybrid search via FTS5 + bge-m3 Vectorize",
+          ],
+          decisions: ["Adopt Cloudflare Workers + Workflows without VPS"],
+          actionItems: [
+            {
+              title: "整理会议纪要并确认 Q4 预算",
+              assignee: "Speaker 2",
+              dueDate: "2026-11-30",
+              sourceStartMs: 7000,
+            },
+          ],
+          speakerReconciliation: {
+            chunk1_speaker_0: "speaker_0",
+          },
+          model: "test-llm",
+        };
+      },
+    };
+
+    const result = await runSessionPipeline(
+      vecEnv,
+      { sessionId: "sess-bilingual-01" },
+      undefined,
+      { transcriptionProvider: customAsr, llmProvider: customLlm }
+    );
+
+    expect(result.utteranceCount).toBe(3);
+    expect(result.actionItemCount).toBe(1);
+    expect(result.audioAutoDeleted).toBe(false);
+    expect(storedVectors.size).toBeGreaterThan(0);
+
+    // Cross-chunk speaker reconciliation merged chunk1_speaker_0 into speaker_0
+    const spkRows = await vecEnv.DB.prepare(
+      `SELECT DISTINCT speaker_id FROM utterances WHERE session_id = 'sess-bilingual-01'`
+    ).all<{ speaker_id: string }>();
+    expect(spkRows.results.map((r) => r.speaker_id).sort()).toEqual([
+      "speaker_0",
+      "speaker_1",
+    ]);
+
+    // Hybrid search finds English query
+    const enHits = await hybridSearch(vecEnv, { query: "battery budget" });
+    expect(enHits.length).toBeGreaterThan(0);
+    expect(enHits[0].citation).toContain("Pixel Watch 5 续航与 MCP 评审");
+    expect(enHits[0].citation).toContain("@ 00:01");
+
+    // Hybrid search finds Mandarin Chinese phrase (CJK-normalized FTS5!)
+    const zhHits = await hybridSearch(vecEnv, { query: "会议纪要" });
+    expect(zhHits.length).toBeGreaterThan(0);
+    expect(zhHits[0].snippet).toContain("会议纪要");
+
+    // Hybrid search finds mixed EN+ZH code-switching query
+    const mixedHits = await hybridSearch(vecEnv, { query: "Cloudflare 预算" });
+    expect(mixedHits.length).toBeGreaterThan(0);
+
+    // Inline speaker rename updates speakers, utterances, and FTS5
+    const renameRes = await worker.fetch(
+      new Request(
+        "https://memory.example.com/api/sessions/sess-bilingual-01/speakers/speaker_0",
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ displayName: "Yipeng" }),
+        }
+      ),
+      vecEnv,
+      ctx
+    );
+    expect(renameRes.status).toBe(200);
+
+    // Export Markdown reflects renamed speaker and structured summary
+    const mdRes = await worker.fetch(
+      new Request("https://memory.example.com/api/sessions/sess-bilingual-01/export.md"),
+      vecEnv,
+      ctx
+    );
+    expect(mdRes.status).toBe(200);
+    const mdText = await mdRes.text();
+    expect(mdText).toContain("# Pixel Watch 5 续航与 MCP 评审");
+    expect(mdText).toContain("**[00:01] Yipeng:**");
+    expect(mdText).toContain("## Decisions");
+    expect(mdText).toContain("整理会议纪要并确认 Q4 预算");
+  });
+
+  it("auto-deletes raw R2 audio when Bee Privacy Mode is enabled and supports nuke-all", async () => {
+    const { env: vecEnv, storedVectors } = createInMemoryVectorEnv(typedEnv);
+    const { ctx, flush } = makeExecutionCtx();
+
+    // Enable auto_delete_audio setting
+    const patchRes = await worker.fetch(
+      new Request("https://memory.example.com/api/settings", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ autoDeleteAudio: true }),
+      }),
+      vecEnv,
+      ctx
+    );
+    expect(patchRes.status).toBe(200);
+
+    // Upload single final chunk — automatically triggers pipeline via waitUntil
+    const bytes = new TextEncoder().encode("ephemeral-privacy-audio");
+    const sha = await sha256Hex(bytes);
+    const upRes = await worker.fetch(
+      new Request("https://memory.example.com/v1/sessions/sess-priv-01/chunks/0", {
+        method: "PUT",
+        headers: {
+          Authorization: `Bearer ${vecEnv.BOOTSTRAP_WATCH_TOKEN}`,
+          "X-Chunk-SHA256": sha,
+          "X-Chunk-Start-Ms": "0",
+          "X-Chunk-Duration-Ms": "10000",
+          "X-Session-Final": "true",
+          "X-Consent-Mode": "solo",
+        },
+        body: bytes,
+      }),
+      vecEnv,
+      ctx
+    );
+    expect(upRes.status).toBe(200);
+    await flush();
+
+    // R2 audio is gone, but D1 transcript & summary remain intact!
+    const r2Obj = await vecEnv.AUDIO_BUCKET.get("audio/sess-priv-01/0000.m4a");
+    expect(r2Obj).toBeNull();
+    const sess = await vecEnv.DB.prepare(
+      `SELECT status, audio_deleted FROM sessions WHERE id = 'sess-priv-01'`
+    ).first<{ status: string; audio_deleted: number }>();
+    expect(sess?.status).toBe("ready");
+    expect(sess?.audio_deleted).toBe(1);
+    expect(storedVectors.size).toBeGreaterThan(0);
+
+    // Also verify audio import endpoint (/api/import)
+    const form = new FormData();
+    form.append(
+      "file",
+      new Blob([new TextEncoder().encode("imported-mp3-bytes")], {
+        type: "audio/mpeg",
+      }),
+      "standup.mp3"
+    );
+    form.append("template", "meeting");
+    form.append("consentMode", "conversation");
+    const importRes = await worker.fetch(
+      new Request("https://memory.example.com/api/import", {
+        method: "POST",
+        body: form,
+      }),
+      vecEnv,
+      ctx
+    );
+    expect(importRes.status).toBe(201);
+    await flush();
+
+    // Nuke all data purges D1 + Vectorize + R2
+    const nukeRes = await worker.fetch(
+      new Request("https://memory.example.com/api/nuke", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ confirm: "DELETE_ALL_DATA" }),
+      }),
+      vecEnv,
+      ctx
+    );
+    expect(nukeRes.status).toBe(200);
+    expect(storedVectors.size).toBe(0);
+    const remaining = await vecEnv.DB.prepare(
+      `SELECT COUNT(*) AS cnt FROM sessions`
+    ).first<{ cnt: number }>();
+    expect(remaining?.cnt).toBe(0);
+  });
+});
