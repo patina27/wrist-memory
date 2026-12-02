@@ -209,6 +209,9 @@ export function renderSessionMarkdown(params: {
       for (const d of decisions) lines.push(`- ${d}`);
       lines.push("");
     }
+    if (summary.raw_markdown?.trim()) {
+      lines.push("## Detailed Notes", "", summary.raw_markdown.trim(), "");
+    }
   }
 
   if (actionItems.length > 0) {

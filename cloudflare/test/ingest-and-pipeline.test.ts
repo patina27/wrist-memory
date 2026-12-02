@@ -634,4 +634,86 @@ describe("Chunk ingest, Workflow pipeline, EN+ZH hybrid search, and retention", 
     expect(hits.length).toBeGreaterThan(0);
     expect(hits[0].sessionId).toBe("sess-retry-01");
   });
+
+  it("persists detailedNotes and auto-names generic speakers without overwriting user renames", async () => {
+    const { env: vecEnv } = createInMemoryVectorEnv(typedEnv);
+    const { ctx } = makeExecutionCtx();
+
+    const now = "2026-12-01T22:02:00.000Z";
+    await vecEnv.DB.batch([
+      vecEnv.DB.prepare(
+        `INSERT INTO sessions (id, title, status, consent_mode, source, template, recorded_at, created_at, updated_at)
+         VALUES ('sess-notes-01', 'Untitled Recording', 'ready', 'conversation', 'watch', 'meeting', ?, ?, ?)`
+      ).bind(now, now, now),
+      vecEnv.DB.prepare(
+        `INSERT INTO speakers (session_id, speaker_id, display_name) VALUES ('sess-notes-01', 'speaker_0', 'Speaker 1')`
+      ),
+      vecEnv.DB.prepare(
+        `INSERT INTO speakers (session_id, speaker_id, display_name) VALUES ('sess-notes-01', 'speaker_1', 'Yipeng')`
+      ),
+      vecEnv.DB.prepare(
+        `INSERT INTO utterances (session_id, chunk_seq, chunk_offset_ms, start_ms, end_ms, speaker_id, speaker_label, text, language)
+         VALUES ('sess-notes-01', 0, 1000, 1000, 5000, 'speaker_0', 'Speaker 1', '我是徐思涵，主要做 unified model。', 'zh')`
+      ),
+      vecEnv.DB.prepare(
+        `INSERT INTO utterances (session_id, chunk_seq, chunk_offset_ms, start_ms, end_ms, speaker_id, speaker_label, text, language)
+         VALUES ('sess-notes-01', 0, 6000, 6000, 10000, 'speaker_1', 'Yipeng', '我做图像生成的 post-training。', 'zh')`
+      ),
+    ]);
+
+    const richLlm: LlmProvider = {
+      name: "rich-llm",
+      async summarize() {
+        return {
+          title: "与徐思涵的技术交流",
+          languageTags: ["zh", "en"],
+          overview: "深入讨论了 unified model 与图像生成 post-training。",
+          keyPoints: ["[00:01] Unified Model — 徐思涵介绍统一模态目标"],
+          detailedNotes:
+            "**参与者**：徐思涵 (Sihan Xu)、Yipeng\n\n## 1. [00:01] 各自方向\n\n- **徐思涵**：推进 unified model。",
+          decisions: [],
+          actionItems: [],
+          speakerReconciliation: {},
+          inferredSpeakers: {
+            speaker_0: "徐思涵 (Sihan Xu)",
+            speaker_1: "Should Not Overwrite",
+          },
+          model: "rich-llm",
+        };
+      },
+    };
+
+    await runSessionPipeline(
+      vecEnv,
+      { sessionId: "sess-notes-01", reSummarizeOnly: true, template: "deep_dive" },
+      undefined,
+      { llmProvider: richLlm }
+    );
+
+    const detailRes = await worker.fetch(
+      new Request("https://memory.example.com/api/sessions/sess-notes-01"),
+      vecEnv,
+      ctx
+    );
+    expect(detailRes.status).toBe(200);
+    const detail = (await detailRes.json()) as {
+      speakers: Array<{ speakerId: string; displayName: string }>;
+      summary: { detailedNotes: string | null };
+    };
+    expect(detail.summary.detailedNotes).toContain("## 1. [00:01] 各自方向");
+    // Generic Speaker 1 auto-named, user-renamed Yipeng preserved
+    const speakerMap = new Map(
+      detail.speakers.map((s) => [s.speakerId, s.displayName])
+    );
+    expect(speakerMap.get("speaker_0")).toBe("徐思涵 (Sihan Xu)");
+    expect(speakerMap.get("speaker_1")).toBe("Yipeng");
+
+    // Export Markdown includes Detailed Notes
+    const mdRes = await worker.fetch(
+      new Request("https://memory.example.com/api/sessions/sess-notes-01/export.md"),
+      vecEnv,
+      ctx
+    );
+    expect(await mdRes.text()).toContain("## Detailed Notes");
+  });
 });

@@ -76,6 +76,7 @@ export interface SessionDetailResponse {
     overview: string;
     keyPoints: string[];
     decisions: string[];
+    detailedNotes: string | null;
     model: string | null;
     updatedAt: string;
   } | null;

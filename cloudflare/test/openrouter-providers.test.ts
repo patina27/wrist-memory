@@ -1,6 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { OpenRouterTranscriptionProvider } from "../src/providers/transcription";
-import { OpenRouterLlmProvider } from "../src/providers/llm";
+import {
+  buildSummarizationPrompt,
+  OpenRouterLlmProvider,
+  resolveDepthProfile,
+} from "../src/providers/llm";
 
 describe("OpenRouter STT & LLM providers", () => {
   afterEach(() => {
@@ -243,6 +247,8 @@ describe("OpenRouter STT & LLM providers", () => {
                     },
                   ],
                   speakerReconciliation: {},
+                  detailedNotes: "## 1. [00:00] OpenRouter Architecture\n\n- Agreed to use a single API key.",
+                  inferredSpeakers: { speaker_0: "Yipeng" },
                 }),
               },
             },
@@ -274,8 +280,39 @@ describe("OpenRouter STT & LLM providers", () => {
     });
 
     expect(capturedBody.model).toBe("google/gemini-4-hydrogen");
+    expect(capturedBody.max_tokens).toBe(16384);
     expect(summary.title).toBe("Pixel Watch OpenRouter Setup");
     expect(summary.model).toBe("google/gemini-4-hydrogen");
     expect(summary.actionItems).toHaveLength(1);
+    expect(summary.detailedNotes).toContain("## 1. [00:00] OpenRouter Architecture");
+    expect(summary.inferredSpeakers).toEqual({ speaker_0: "Yipeng" });
+  });
+
+  it("scales summarization depth profile for short vs long recordings", () => {
+    const shortProfile = resolveDepthProfile({
+      transcriptLines: [
+        { startMs: 30_000, speakerId: "speaker_0", speakerLabel: "Speaker 1", text: "Quick reminder to buy milk.", chunkSeq: 0 },
+      ],
+      template: "solo",
+      consentMode: "solo",
+      recordedAt: "2026-12-01T22:00:00.000Z",
+      existingSpeakers: [],
+    });
+    expect(shortProfile.tier).toBe("short");
+
+    const longPrompt = buildSummarizationPrompt({
+      transcriptLines: [
+        { startMs: 0, speakerId: "speaker_0", speakerLabel: "Speaker 1", text: "Intro about unified models.", chunkSeq: 0 },
+        { startMs: 55 * 60_000, speakerId: "speaker_1", speakerLabel: "Speaker 2", text: "Wrapping up behavior tree RL discussion.", chunkSeq: 3 },
+      ],
+      template: "deep_dive",
+      consentMode: "conversation",
+      recordedAt: "2026-12-01T22:02:00.000Z",
+      existingSpeakers: [{ speakerId: "speaker_0", displayName: "Speaker 1" }],
+    });
+    expect(longPrompt.system).toContain("Conversation depth tier: LONG");
+    expect(longPrompt.system).toContain("4-8 chronological numbered topic chapters");
+    expect(longPrompt.system).toContain("inferredSpeakers");
+    expect(longPrompt.user).toContain("Existing speakers: speaker_0=\"Speaker 1\"");
   });
 });

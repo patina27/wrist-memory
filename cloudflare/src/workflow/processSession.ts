@@ -392,6 +392,42 @@ export async function runSessionPipeline(
               `DELETE FROM speakers WHERE session_id = ? AND speaker_id = ?`
             ).bind(sessionId, fromId),
           ]);
+          speakerDisplayMap.delete(fromId);
+        }
+      }
+
+      // Auto-name speakers from transcript context without overwriting user-renamed speakers
+      if (summary.inferredSpeakers) {
+        const genericSpeakerPattern = /^Speaker\s+\d+$/i;
+        const placeholderNamePattern =
+          /^(?:Speaker\s+\d+|speaker_\d+|chunk\d+_speaker_\d+|unknown|n\/a)$/i;
+        for (const [rawSpeakerId, rawName] of Object.entries(
+          summary.inferredSpeakers
+        )) {
+          const speakerId =
+            summary.speakerReconciliation?.[rawSpeakerId] ?? rawSpeakerId;
+          const currentName = speakerDisplayMap.get(speakerId);
+          const cleanName = rawName.trim();
+          if (
+            !currentName ||
+            !genericSpeakerPattern.test(currentName) ||
+            !cleanName ||
+            placeholderNamePattern.test(cleanName)
+          ) {
+            continue;
+          }
+          await env.DB.batch([
+            env.DB.prepare(
+              `UPDATE speakers SET display_name = ? WHERE session_id = ? AND speaker_id = ?`
+            ).bind(cleanName, sessionId, speakerId),
+            env.DB.prepare(
+              `UPDATE utterances SET speaker_label = ? WHERE session_id = ? AND speaker_id = ?`
+            ).bind(cleanName, sessionId, speakerId),
+            env.DB.prepare(
+              `UPDATE utterances_fts SET speaker_label = ? WHERE session_id = ? AND speaker_label = ?`
+            ).bind(cleanName, sessionId, currentName),
+          ]);
+          speakerDisplayMap.set(speakerId, cleanName);
         }
       }
 
@@ -404,6 +440,7 @@ export async function runSessionPipeline(
            overview = excluded.overview,
            key_points = excluded.key_points,
            decisions = excluded.decisions,
+           raw_markdown = excluded.raw_markdown,
            model = excluded.model,
            updated_at = excluded.updated_at`
       )
@@ -413,7 +450,7 @@ export async function runSessionPipeline(
           summary.overview,
           JSON.stringify(summary.keyPoints),
           JSON.stringify(summary.decisions),
-          "",
+          summary.detailedNotes ?? "",
           summary.model,
           now,
           now

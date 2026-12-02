@@ -200,6 +200,7 @@ export function createMemoryMcpServer(env: Env): McpServer {
               overview: summary.overview,
               key_points: safeJsonParse<string[]>(summary.key_points, []),
               decisions: safeJsonParse<string[]>(summary.decisions, []),
+              detailed_notes: summary.raw_markdown || null,
             }
           : null,
         action_items: actionItems.results.map((a) => ({

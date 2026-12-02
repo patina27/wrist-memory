@@ -174,6 +174,8 @@ export interface SummaryResult {
     sourceStartMs?: number | null;
   }>;
   speakerReconciliation?: Record<string, string>;
+  inferredSpeakers?: Record<string, string>;
+  detailedNotes?: string;
   model: string;
 }
 

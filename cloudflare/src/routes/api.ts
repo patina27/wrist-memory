@@ -219,6 +219,7 @@ apiRoutes.get("/api/sessions/:id", async (c) => {
           overview: summaryRow.overview,
           keyPoints: safeJsonParse<string[]>(summaryRow.key_points, []),
           decisions: safeJsonParse<string[]>(summaryRow.decisions, []),
+          detailedNotes: summaryRow.raw_markdown || null,
           model: summaryRow.model,
           updatedAt: summaryRow.updated_at,
         }

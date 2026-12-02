@@ -18,7 +18,179 @@ interface Props {
   onDeleted: () => void;
 }
 
-const TEMPLATES = ["meeting", "lecture", "interview", "brainstorm", "solo"];
+const TEMPLATES = [
+  "meeting",
+  "deep_dive",
+  "lecture",
+  "interview",
+  "brainstorm",
+  "solo",
+];
+
+function parseTimestampMs(label: string): number | null {
+  const parts = label.split(":").map((p) => Number(p));
+  if (parts.some((n) => !Number.isFinite(n) || n < 0)) return null;
+  if (parts.length === 2) {
+    return (parts[0] * 60 + parts[1]) * 1000;
+  }
+  if (parts.length === 3) {
+    return (parts[0] * 3600 + parts[1] * 60 + parts[2]) * 1000;
+  }
+  return null;
+}
+
+function renderInlineMarkdown(
+  text: string,
+  onSeek: (ms: number) => void,
+  keyPrefix: string
+): React.ReactNode[] {
+  // Match clickable timestamps [MM:SS] or [HH:MM:SS] (optionally range [MM:SS–MM:SS]), **bold**, or `code`
+  const tokenRegex =
+    /(\[\d{1,2}:\d{2}(?::\d{2})?(?:\s*[–-]\s*\d{1,2}:\d{2}(?::\d{2})?)?\]|\*\*[^*]+\*\*|`[^`]+`)/g;
+  const parts = text.split(tokenRegex);
+  return parts.map((part, idx) => {
+    const key = `${keyPrefix}-${idx}`;
+    if (part.startsWith("[") && part.endsWith("]")) {
+      const firstTsMatch = part.match(/\d{1,2}:\d{2}(?::\d{2})?/);
+      const ms = firstTsMatch ? parseTimestampMs(firstTsMatch[0]) : null;
+      if (ms != null) {
+        return (
+          <button
+            key={key}
+            type="button"
+            className="timestamp-chip"
+            style={{
+              cursor: "pointer",
+              border: "none",
+              marginRight: 4,
+              verticalAlign: "baseline",
+            }}
+            onClick={() => onSeek(ms)}
+          >
+            {part.slice(1, -1)}
+          </button>
+        );
+      }
+    }
+    if (part.startsWith("**") && part.endsWith("**")) {
+      return (
+        <strong key={key} style={{ color: "#f8fafc" }}>
+          {part.slice(2, -2)}
+        </strong>
+      );
+    }
+    if (part.startsWith("`") && part.endsWith("`")) {
+      return (
+        <code
+          key={key}
+          style={{
+            background: "rgba(148, 163, 184, 0.16)",
+            padding: "1px 4px",
+            borderRadius: 4,
+            fontSize: "0.85em",
+          }}
+        >
+          {part.slice(1, -1)}
+        </code>
+      );
+    }
+    return <React.Fragment key={key}>{part}</React.Fragment>;
+  });
+}
+
+const DetailedNotesView: React.FC<{
+  markdown: string;
+  onSeek: (ms: number) => void;
+}> = ({ markdown, onSeek }) => {
+  const lines = markdown.split(/\r?\n/);
+  const blocks: React.ReactNode[] = [];
+  let listItems: Array<{ indent: number; text: string }> = [];
+
+  const flushList = (key: string) => {
+    if (listItems.length === 0) return;
+    blocks.push(
+      <ul
+        key={key}
+        style={{
+          margin: "4px 0 8px",
+          paddingLeft: 18,
+          lineHeight: 1.6,
+          fontSize: "0.9rem",
+        }}
+      >
+        {listItems.map((item, i) => (
+          <li
+            key={i}
+            style={{
+              marginLeft: item.indent >= 2 ? 14 : 0,
+              marginBottom: 4,
+            }}
+          >
+            {renderInlineMarkdown(item.text, onSeek, `${key}-li-${i}`)}
+          </li>
+        ))}
+      </ul>
+    );
+    listItems = [];
+  };
+
+  lines.forEach((rawLine, idx) => {
+    const trimmed = rawLine.trim();
+    if (!trimmed) {
+      flushList(`ul-${idx}`);
+      return;
+    }
+    if (/^---+$/.test(trimmed)) {
+      flushList(`ul-${idx}`);
+      blocks.push(
+        <hr
+          key={`hr-${idx}`}
+          style={{
+            border: "none",
+            borderTop: "1px solid rgba(148, 163, 184, 0.2)",
+            margin: "10px 0",
+          }}
+        />
+      );
+      return;
+    }
+    const headingMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
+    if (headingMatch) {
+      flushList(`ul-${idx}`);
+      const level = headingMatch[1].length;
+      blocks.push(
+        <h4
+          key={`h-${idx}`}
+          style={{
+            margin: level <= 2 ? "14px 0 6px" : "10px 0 4px",
+            fontSize: level <= 2 ? "0.96rem" : "0.9rem",
+            color: level <= 2 ? "#e2e8f0" : "#cbd5e1",
+          }}
+        >
+          {renderInlineMarkdown(headingMatch[2], onSeek, `h-${idx}`)}
+        </h4>
+      );
+      return;
+    }
+    const bulletMatch = rawLine.match(/^(\s*)[-*•]\s+(.+)$/);
+    if (bulletMatch) {
+      listItems.push({ indent: bulletMatch[1].length, text: bulletMatch[2] });
+      return;
+    }
+    flushList(`ul-${idx}`);
+    blocks.push(
+      <p
+        key={`p-${idx}`}
+        style={{ margin: "6px 0", lineHeight: 1.6, fontSize: "0.9rem" }}
+      >
+        {renderInlineMarkdown(trimmed, onSeek, `p-${idx}`)}
+      </p>
+    );
+  });
+  flushList("ul-end");
+
+  return <div>{blocks}</div>;
+};
 
 export const SessionDetail: React.FC<Props> = ({
   sessionId,
@@ -347,9 +519,34 @@ export const SessionDetail: React.FC<Props> = ({
                     </h4>
                     <ul style={{ margin: 0, paddingLeft: 18, lineHeight: 1.55, fontSize: "0.9rem" }}>
                       {summary.keyPoints.map((kp, i) => (
-                        <li key={i}>{kp}</li>
+                        <li key={i} style={{ marginBottom: 4 }}>
+                          {renderInlineMarkdown(
+                            kp,
+                            (ms) => playerRef.current?.seekToGlobalMs(ms, true),
+                            `kp-${i}`
+                          )}
+                        </li>
                       ))}
                     </ul>
+                  </div>
+                )}
+                {summary.detailedNotes && (
+                  <div
+                    style={{
+                      borderTop: "1px solid rgba(148, 163, 184, 0.2)",
+                      paddingTop: 10,
+                      marginTop: 4,
+                    }}
+                  >
+                    <h4 style={{ margin: "0 0 6px", fontSize: "0.86rem", color: "#94a3b8" }}>
+                      Detailed Notes
+                    </h4>
+                    <DetailedNotesView
+                      markdown={summary.detailedNotes}
+                      onSeek={(ms) =>
+                        playerRef.current?.seekToGlobalMs(ms, true)
+                      }
+                    />
                   </div>
                 )}
                 {summary.decisions.length > 0 && (
