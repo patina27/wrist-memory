@@ -43,6 +43,21 @@ export interface PipelineOverrides {
   llmProvider?: LlmProvider;
 }
 
+const D1_BATCH_SIZE = 50;
+
+async function runD1Batches(
+  db: D1Database,
+  statements: D1PreparedStatement[],
+  batchSize = D1_BATCH_SIZE
+): Promise<D1Result[]> {
+  const results: D1Result[] = [];
+  for (let i = 0; i < statements.length; i += batchSize) {
+    const batchResults = await db.batch(statements.slice(i, i + batchSize));
+    results.push(...batchResults);
+  }
+  return results;
+}
+
 /**
  * Core durable session processing pipeline:
  * 1. Per-chunk BYOK ASR + Diarization (offset by chunk_start_ms, no ffmpeg needed)
@@ -134,6 +149,36 @@ export async function runSessionPipeline(
         const chunkResult = await step.do(
           `transcribe-chunk-${chunk.seq}`,
           async () => {
+            // Reuse already-transcribed chunks on retry unless forced, avoiding redundant CPU & STT calls
+            if (chunk.status === "transcribed" && !params.forceRetranscribe) {
+              const existing = await env.DB.prepare(
+                `SELECT text, language FROM utterances
+                 WHERE session_id = ? AND chunk_seq = ?
+                 ORDER BY start_ms ASC, id ASC`
+              )
+                .bind(sessionId, chunk.seq)
+                .all<{ text: string; language: string | null }>();
+
+              const langs = new Set<string>();
+              let lastText = "";
+              for (const row of existing.results) {
+                if (row.language) {
+                  langs.add(
+                    row.language === "zho"
+                      ? "zh"
+                      : row.language === "eng"
+                        ? "en"
+                        : row.language
+                  );
+                }
+                if (row.text) lastText = row.text;
+              }
+              return {
+                detectedLanguages: Array.from(langs),
+                trailingText: lastText,
+              };
+            }
+
             const obj = await env.AUDIO_BUCKET.get(chunk.r2_key);
             if (!obj) {
               throw new Error(
@@ -162,7 +207,7 @@ export async function runSessionPipeline(
               previousContext: trailingContext || undefined,
             });
 
-            // Replace any prior utterances for this chunk idempotently
+            // Replace any prior utterances for this chunk idempotently (batched to minimize D1 RPCs)
             const oldRows = await env.DB.prepare(
               `SELECT id FROM utterances WHERE session_id = ? AND chunk_seq = ?`
             )
@@ -170,7 +215,7 @@ export async function runSessionPipeline(
               .all<{ id: number }>();
 
             if (oldRows.results.length > 0) {
-              await env.DB.batch([
+              await runD1Batches(env.DB, [
                 ...oldRows.results.map((r) =>
                   env.DB.prepare(
                     `DELETE FROM utterances_fts WHERE utterance_id = ?`
@@ -185,7 +230,7 @@ export async function runSessionPipeline(
             const seenSpeakers = new Map<string, string>();
             let lastText = "";
 
-            for (const seg of result.segments) {
+            const preparedRows = result.segments.map((seg) => {
               const globalStartMs = effectiveChunkStartMs + seg.startMs;
               const globalEndMs = effectiveChunkStartMs + seg.endMs;
               // Namespace speaker IDs on chunks > 0 when multi-chunk so reconciliation can map cleanly
@@ -195,57 +240,70 @@ export async function runSessionPipeline(
                   : `chunk${chunk.seq}_${seg.speakerId}`;
               const speakerLabel = seg.speakerLabel;
               seenSpeakers.set(speakerId, speakerLabel);
-
-              const inserted = await env.DB.prepare(
-                `INSERT INTO utterances (
-                   session_id, chunk_seq, chunk_offset_ms, start_ms, end_ms,
-                   speaker_id, speaker_label, text, language, confidence
-                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-              )
-                .bind(
-                  sessionId,
-                  chunk.seq,
-                  seg.startMs,
-                  globalStartMs,
-                  globalEndMs,
-                  speakerId,
-                  speakerLabel,
-                  seg.text,
-                  seg.language ?? null,
-                  seg.confidence ?? null
-                )
-                .run();
-
-              const utteranceId = Number(inserted.meta.last_row_id);
-              await env.DB.prepare(
-                `INSERT INTO utterances_fts (indexed_text, speaker_label, session_id, utterance_id, start_ms)
-                 VALUES (?, ?, ?, ?, ?)`
-              )
-                .bind(
-                  normalizeForFts(seg.text),
-                  speakerLabel,
-                  sessionId,
-                  utteranceId,
-                  globalStartMs
-                )
-                .run();
-
               lastText = seg.text;
+              return {
+                seg,
+                globalStartMs,
+                globalEndMs,
+                speakerId,
+                speakerLabel,
+              };
+            });
+
+            if (preparedRows.length > 0) {
+              const insertedResults = await runD1Batches(
+                env.DB,
+                preparedRows.map((row) =>
+                  env.DB.prepare(
+                    `INSERT INTO utterances (
+                       session_id, chunk_seq, chunk_offset_ms, start_ms, end_ms,
+                       speaker_id, speaker_label, text, language, confidence
+                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+                  ).bind(
+                    sessionId,
+                    chunk.seq,
+                    row.seg.startMs,
+                    row.globalStartMs,
+                    row.globalEndMs,
+                    row.speakerId,
+                    row.speakerLabel,
+                    row.seg.text,
+                    row.seg.language ?? null,
+                    row.seg.confidence ?? null
+                  )
+                )
+              );
+
+              await runD1Batches(
+                env.DB,
+                preparedRows.map((row, idx) =>
+                  env.DB.prepare(
+                    `INSERT INTO utterances_fts (indexed_text, speaker_label, session_id, utterance_id, start_ms)
+                     VALUES (?, ?, ?, ?, ?)`
+                  ).bind(
+                    normalizeForFts(row.seg.text),
+                    row.speakerLabel,
+                    sessionId,
+                    Number(insertedResults[idx].meta.last_row_id),
+                    row.globalStartMs
+                  )
+                )
+              );
             }
 
-            for (const [speakerId, displayName] of seenSpeakers.entries()) {
-              await env.DB.prepare(
+            const finalStmts: D1PreparedStatement[] = Array.from(
+              seenSpeakers.entries()
+            ).map(([speakerId, displayName]) =>
+              env.DB.prepare(
                 `INSERT OR IGNORE INTO speakers (session_id, speaker_id, display_name) VALUES (?, ?, ?)`
-              )
-                .bind(sessionId, speakerId, displayName)
-                .run();
-            }
-
-            await env.DB.prepare(
-              `UPDATE chunks SET status = 'transcribed' WHERE session_id = ? AND seq = ?`
-            )
-              .bind(sessionId, chunk.seq)
-              .run();
+              ).bind(sessionId, speakerId, displayName)
+            );
+            finalStmts.push(
+              env.DB.prepare(
+                `UPDATE chunks SET status = 'transcribed' WHERE session_id = ? AND seq = ?`
+              ).bind(sessionId, chunk.seq)
+            );
+            await runD1Batches(env.DB, finalStmts);
 
             return {
               detectedLanguages: result.detectedLanguages,
@@ -369,22 +427,25 @@ export async function runSessionPipeline(
         .bind(sessionId)
         .run();
 
-      for (const item of summary.actionItems) {
-        await env.DB.prepare(
-          `INSERT INTO action_items (id, session_id, title, assignee, due_date, status, source_start_ms, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?)`
-        )
-          .bind(
-            crypto.randomUUID(),
-            sessionId,
-            item.title,
-            item.assignee ?? null,
-            item.dueDate ?? null,
-            item.sourceStartMs ?? null,
-            now,
-            now
+      if (summary.actionItems.length > 0) {
+        await runD1Batches(
+          env.DB,
+          summary.actionItems.map((item) =>
+            env.DB.prepare(
+              `INSERT INTO action_items (id, session_id, title, assignee, due_date, status, source_start_ms, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?)`
+            ).bind(
+              crypto.randomUUID(),
+              sessionId,
+              item.title,
+              item.assignee ?? null,
+              item.dueDate ?? null,
+              item.sourceStartMs ?? null,
+              now,
+              now
+            )
           )
-          .run();
+        );
       }
 
       const totalDurationMs =
@@ -451,7 +512,8 @@ export async function runSessionPipeline(
 
         if (windows.length === 0) return;
 
-        await env.DB.batch(
+        await runD1Batches(
+          env.DB,
           windows.map((w) =>
             env.DB.prepare(
               `INSERT OR REPLACE INTO vector_chunks (id, session_id, start_ms, end_ms, text)

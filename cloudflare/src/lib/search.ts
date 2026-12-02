@@ -33,13 +33,19 @@ export async function embedTexts(
 ): Promise<number[][] | null> {
   if (!env.AI || texts.length === 0) return null;
   try {
-    const res = (await env.AI.run("@cf/baai/bge-m3", {
-      text: texts,
-    })) as { data?: number[][] };
-    if (res && Array.isArray(res.data)) {
-      return res.data;
+    const allEmbeddings: number[][] = [];
+    const batchSize = 32;
+    for (let i = 0; i < texts.length; i += batchSize) {
+      const slice = texts.slice(i, i + batchSize);
+      const res = (await env.AI.run("@cf/baai/bge-m3", {
+        text: slice,
+      })) as { data?: number[][] };
+      if (!res || !Array.isArray(res.data) || res.data.length !== slice.length) {
+        return null;
+      }
+      allEmbeddings.push(...res.data);
     }
-    return null;
+    return allEmbeddings;
   } catch (err) {
     console.warn("Workers AI bge-m3 embedding unavailable:", err);
     return null;

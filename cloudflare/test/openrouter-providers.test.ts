@@ -172,6 +172,48 @@ describe("OpenRouter STT & LLM providers", () => {
     expect(res.detectedLanguages).toEqual(expect.arrayContaining(["zh", "en"]));
   });
 
+  it("encodes large audio payloads natively without btoa/fromCharCode string copying and sends valid JSON", async () => {
+    const btoaSpy = vi.spyOn(globalThis, "btoa");
+    let capturedBody = "";
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+      capturedBody = String(init?.body ?? "");
+      return new Response(
+        JSON.stringify({
+          language: "en",
+          segments: [{ id: 0, start: 0, end: 1.0, text: "Test chunk.", speaker: 0 }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    });
+
+    const provider = new OpenRouterTranscriptionProvider(
+      "sk-or-test-key",
+      "elevenlabs/scribe-v2"
+    );
+
+    const largeAudio = new Uint8Array(256 * 1024);
+    for (let i = 0; i < largeAudio.length; i++) largeAudio[i] = i & 0xff;
+
+    const res = await provider.transcribe({
+      audioBytes: largeAudio.buffer as ArrayBuffer,
+      contentType: "audio/mp4",
+      filename: "chunk_0002.m4a",
+    });
+
+    expect(btoaSpy).not.toHaveBeenCalled();
+    const parsed = JSON.parse(capturedBody);
+    expect(parsed.model).toBe("elevenlabs/scribe-v2");
+    expect(parsed.input_audio.format).toBe("m4a");
+    const expectedB64 = (
+      globalThis as unknown as {
+        Buffer: { from(u: Uint8Array): { toString(enc: string): string } };
+      }
+    ).Buffer.from(largeAudio).toString("base64");
+    expect(parsed.input_audio.data).toBe(expectedB64);
+    expect(res.segments).toHaveLength(1);
+  });
+
   it("summarizes via OpenRouter Gemini 4 Hydrogen and parses structured JSON", async () => {
     let capturedBody: Record<string, unknown> = {};
 

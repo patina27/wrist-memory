@@ -1,5 +1,5 @@
 import { env } from "cloudflare:test";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import worker from "../src/index";
 import { sha256Hex } from "../src/lib/crypto";
 import { hybridSearch } from "../src/lib/search";
@@ -539,5 +539,99 @@ describe("Chunk ingest, Workflow pipeline, EN+ZH hybrid search, and retention", 
       `SELECT COUNT(*) AS cnt FROM sessions`
     ).first<{ cnt: number }>();
     expect(remaining?.cnt).toBe(0);
+  });
+
+  it("batches chunk utterance/FTS writes via D1 batch and skips already-transcribed chunks on retry", async () => {
+    const { env: vecEnv } = createInMemoryVectorEnv(typedEnv);
+    const now = "2026-12-01T14:02:00.000Z";
+    const c0 = new TextEncoder().encode("chunk0-already-done");
+    const c1 = new TextEncoder().encode("chunk1-pending");
+    await vecEnv.AUDIO_BUCKET.put("audio/sess-retry-01/0000.m4a", c0);
+    await vecEnv.AUDIO_BUCKET.put("audio/sess-retry-01/0001.m4a", c1);
+
+    await vecEnv.DB.batch([
+      vecEnv.DB.prepare(
+        `INSERT INTO sessions (id, title, status, consent_mode, source, template, total_chunks, recorded_at, created_at, updated_at)
+         VALUES ('sess-retry-01', 'Untitled Recording', 'error', 'conversation', 'watch', 'meeting', 2, ?, ?, ?)`
+      ).bind(now, now, now),
+      vecEnv.DB.prepare(
+        `INSERT INTO chunks (session_id, seq, r2_key, sha256, size_bytes, content_type, chunk_start_ms, duration_ms, status, created_at)
+         VALUES ('sess-retry-01', 0, 'audio/sess-retry-01/0000.m4a', ?, ?, 'audio/mp4', 0, 900000, 'transcribed', ?)`
+      ).bind(await sha256Hex(c0), c0.byteLength, now),
+      vecEnv.DB.prepare(
+        `INSERT INTO chunks (session_id, seq, r2_key, sha256, size_bytes, content_type, chunk_start_ms, duration_ms, status, created_at)
+         VALUES ('sess-retry-01', 1, 'audio/sess-retry-01/0001.m4a', ?, ?, 'audio/mp4', 900000, 900000, 'uploaded', ?)`
+      ).bind(await sha256Hex(c1), c1.byteLength, now),
+      vecEnv.DB.prepare(
+        `INSERT INTO utterances (session_id, chunk_seq, chunk_offset_ms, start_ms, end_ms, speaker_id, speaker_label, text, language, confidence)
+         VALUES ('sess-retry-01', 0, 1000, 1000, 5000, 'speaker_0', 'Speaker 1', 'Chunk zero context line.', 'en', 0.99)`
+      ),
+      vecEnv.DB.prepare(
+        `INSERT INTO speakers (session_id, speaker_id, display_name) VALUES ('sess-retry-01', 'speaker_0', 'Speaker 1')`
+      ),
+    ]);
+
+    const transcribedFilenames: string[] = [];
+    const batchSpy = vi.spyOn(vecEnv.DB, "batch");
+
+    const manySegments = Array.from({ length: 120 }, (_, i) => ({
+      speakerId: i % 2 === 0 ? "speaker_0" : "speaker_1",
+      speakerLabel: i % 2 === 0 ? "Speaker 1" : "Speaker 2",
+      startMs: i * 5000,
+      endMs: i * 5000 + 4000,
+      text: `Utterance number ${i} about Pixel Watch 5 语音记忆。`,
+      language: "zh",
+      confidence: 0.95,
+    }));
+
+    const spyAsr: TranscriptionProvider = {
+      name: "spy-asr",
+      async transcribe(input) {
+        transcribedFilenames.push(input.filename ?? "");
+        expect(input.previousContext).toContain("Chunk zero context line.");
+        return {
+          provider: "spy-asr",
+          detectedLanguages: ["zh", "en"],
+          segments: manySegments,
+        };
+      },
+    };
+
+    const stubLlm: LlmProvider = {
+      name: "stub-llm",
+      async summarize() {
+        return {
+          title: "Retry Batching Session",
+          languageTags: ["zh", "en"],
+          overview: "Verified resume from chunk 1 with batched writes.",
+          keyPoints: ["Batched D1 inserts"],
+          decisions: [],
+          actionItems: [
+            { title: "Follow up on chunk 1", assignee: "Speaker 1", dueDate: null, sourceStartMs: 900000 },
+          ],
+          speakerReconciliation: { chunk1_speaker_0: "speaker_0" },
+          model: "stub-llm",
+        };
+      },
+    };
+
+    const result = await runSessionPipeline(
+      vecEnv,
+      { sessionId: "sess-retry-01" },
+      undefined,
+      { transcriptionProvider: spyAsr, llmProvider: stubLlm }
+    );
+
+    // Must skip already-transcribed chunk 0 and only transcribe chunk 1
+    expect(transcribedFilenames).toEqual(["chunk_0001.m4a"]);
+    expect(result.utteranceCount).toBe(121);
+
+    // Must have batched the 120 utterances + 120 FTS rows via DB.batch()
+    expect(batchSpy.mock.calls.length).toBeGreaterThanOrEqual(4);
+
+    // Verify FTS search works on the batched utterances from chunk 1
+    const hits = await hybridSearch(vecEnv, { query: "语音记忆" });
+    expect(hits.length).toBeGreaterThan(0);
+    expect(hits[0].sessionId).toBe("sess-retry-01");
   });
 });

@@ -15,6 +15,7 @@ export interface SessionWorkflowParams {
   sessionId: string;
   template?: string;
   reSummarizeOnly?: boolean;
+  forceRetranscribe?: boolean;
 }
 
 export interface Env {

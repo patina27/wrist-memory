@@ -232,8 +232,24 @@ export class OpenAiTranscriptionProvider implements TranscriptionProvider {
   }
 }
 
+type NodeBufferStatic = {
+  from(data: ArrayBuffer | Uint8Array): { toString(encoding: "base64"): string };
+};
+
+type Uint8ArrayWithToBase64 = Uint8Array & {
+  toBase64?: () => string;
+};
+
 function arrayBufferToBase64(buffer: ArrayBuffer): string {
-  const bytes = new Uint8Array(buffer);
+  // Prefer native C++ Buffer (nodejs_compat) or ES2025 Uint8Array.toBase64 (~0.6-1ms vs ~77ms for String.fromCharCode+btoa on 5.5MB chunks)
+  const nodeBuffer = (globalThis as { Buffer?: NodeBufferStatic }).Buffer;
+  if (nodeBuffer && typeof nodeBuffer.from === "function") {
+    return nodeBuffer.from(buffer).toString("base64");
+  }
+  const bytes = new Uint8Array(buffer) as Uint8ArrayWithToBase64;
+  if (typeof bytes.toBase64 === "function") {
+    return bytes.toBase64();
+  }
   const chunkSize = 0x8000;
   let binary = "";
   for (let i = 0; i < bytes.length; i += chunkSize) {
@@ -261,13 +277,14 @@ function inferAudioFormat(filename: string, contentType: string): string {
   return "m4a";
 }
 
+const WORD_CJK_RE = /[\u3400-\u9fff\uf900-\ufaff\u3000-\u303f\uff00-\uffef]/;
+const WORD_CLOSING_PUNCT_RE = /^[,.;:!?)\]}，。；：！？、）】》]$/;
+
 function smartJoinWords(words: string[]): string {
   let out = "";
-  const isCjk = (ch: string) => /[\u3400-\u9fff\uf900-\ufaff\u3000-\u303f\uff00-\uffef]/.test(ch);
-  const isClosingPunct = (ch: string) => /^[,.;:!?)\]}，。；：！？、）】》]$/.test(ch);
 
-  for (const raw of words) {
-    const token = raw.trim();
+  for (let i = 0; i < words.length; i++) {
+    const token = words[i].trim();
     if (!token) continue;
     if (!out) {
       out = token;
@@ -275,7 +292,10 @@ function smartJoinWords(words: string[]): string {
     }
     const prevChar = out[out.length - 1];
     const nextChar = token[0];
-    if (isClosingPunct(nextChar) || (isCjk(prevChar) && isCjk(nextChar))) {
+    if (
+      WORD_CLOSING_PUNCT_RE.test(nextChar) ||
+      (WORD_CJK_RE.test(prevChar) && WORD_CJK_RE.test(nextChar))
+    ) {
       out += token;
     } else {
       out += ` ${token}`;
@@ -303,18 +323,14 @@ export class OpenRouterTranscriptionProvider implements TranscriptionProvider {
     const isAzureMai = this.model.startsWith("microsoft/mai-transcribe");
     const isDeepgram = this.model.startsWith("deepgram/");
 
-    const body: Record<string, unknown> = {
+    const bodyMeta: Record<string, unknown> = {
       model: this.model,
-      input_audio: {
-        data: base64Audio,
-        format,
-      },
       response_format: "verbose_json",
       timestamp_granularities: ["segment", "word"],
     };
 
     if (isAzureMai) {
-      body.provider = {
+      bodyMeta.provider = {
         options: {
           azure: {
             diarization: { enabled: true },
@@ -322,9 +338,9 @@ export class OpenRouterTranscriptionProvider implements TranscriptionProvider {
         },
       };
     } else if (isDeepgram) {
-      body.language = "multi";
-      body.diarize = true;
-      body.provider = {
+      bodyMeta.language = "multi";
+      bodyMeta.diarize = true;
+      bodyMeta.provider = {
         options: {
           deepgram: {
             diarize: true,
@@ -334,15 +350,19 @@ export class OpenRouterTranscriptionProvider implements TranscriptionProvider {
         },
       };
     } else {
-      body.diarize = true;
+      bodyMeta.diarize = true;
     }
 
     if (!isDeepgram && input.customVocabulary && input.customVocabulary.length > 0) {
-      body.keyterms = input.customVocabulary.slice(0, 50);
+      bodyMeta.keyterms = input.customVocabulary.slice(0, 50);
     }
 
-    const sendRequest = async (payloadBody: Record<string, unknown>) =>
-      fetch("https://openrouter.ai/api/v1/audio/transcriptions", {
+    // Splice base64 directly without JSON.stringify scanning 7MB+ of [A-Za-z0-9+/=] characters
+    const audioFieldSuffix = `,"input_audio":{"data":"${base64Audio}","format":${JSON.stringify(format)}}}`;
+
+    const sendRequest = async (meta: Record<string, unknown>) => {
+      const metaJson = JSON.stringify(meta);
+      return fetch("https://openrouter.ai/api/v1/audio/transcriptions", {
         method: "POST",
         headers: {
           Authorization: `Bearer ${this.apiKey}`,
@@ -350,21 +370,22 @@ export class OpenRouterTranscriptionProvider implements TranscriptionProvider {
           "HTTP-Referer": this.siteUrl,
           "X-Title": "Pixel Watch Recorder",
         },
-        body: JSON.stringify(payloadBody),
+        body: `${metaJson.slice(0, -1)}${audioFieldSuffix}`,
       });
+    };
 
-    let response = await sendRequest(body);
+    let response = await sendRequest(bodyMeta);
 
     // Some STT models reject keyterms or top-level diarize with 400; retry cleanly without unsupported extras
-    if (response.status === 400 && (body.keyterms || body.diarize)) {
-      const fallbackBody = { ...body };
-      if (fallbackBody.keyterms) {
-        delete fallbackBody.keyterms;
-        response = await sendRequest(fallbackBody);
+    if (response.status === 400 && (bodyMeta.keyterms || bodyMeta.diarize)) {
+      const fallbackMeta = { ...bodyMeta };
+      if (fallbackMeta.keyterms) {
+        delete fallbackMeta.keyterms;
+        response = await sendRequest(fallbackMeta);
       }
-      if (response.status === 400 && fallbackBody.diarize) {
-        delete fallbackBody.diarize;
-        response = await sendRequest(fallbackBody);
+      if (response.status === 400 && fallbackMeta.diarize) {
+        delete fallbackMeta.diarize;
+        response = await sendRequest(fallbackMeta);
       }
     }
 
