@@ -11,13 +11,8 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -42,13 +37,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -71,7 +61,6 @@ import androidx.wear.compose.material.ToggleChip
 import androidx.wear.compose.material.ToggleChipDefaults
 import com.pixelwatchrecorder.watch.audio.AmbientState
 import com.pixelwatchrecorder.watch.audio.BatteryMonitor
-import com.pixelwatchrecorder.watch.audio.NotificationHelper
 import com.pixelwatchrecorder.watch.audio.RecordingForegroundService
 import com.pixelwatchrecorder.watch.audio.WristGestureDetector
 import com.pixelwatchrecorder.watch.data.ChunkLedger
@@ -85,9 +74,6 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
-import kotlin.math.PI
-import kotlin.math.cos
-import kotlin.math.sin
 
 class MainActivity : ComponentActivity() {
 
@@ -534,12 +520,11 @@ private fun ConsentNoticeScreen(onAcknowledge: () -> Unit) {
 }
 
 /**
- * Minimalist OLED watch-face UI:
- * - Pure black dial with subtle 60-minute bezel ticks and crisp digital time
- * - No red buttons or loud banners; active recording uses a quiet cool-silver
- *   seconds bezel arc and muted elapsed counter below the time
- * - Double-tap anywhere OR flick/twist wrist to toggle recording
- * - Long-press anywhere (or tap subtle bottom dots) to open Settings
+ * Ultra-low-power minimalist OLED screen:
+ * - Pure black background with zero continuous animations and zero 1 Hz redraws
+ * - Clock updates only once per minute on minute boundaries
+ * - Active recording shows a static subtle silver ring & REC indicator (no per-second timer churn)
+ * - Double-tap anywhere OR flick/twist wrist to toggle recording; long-press for Settings
  */
 @Composable
 private fun MinimalWatchFaceScreen(
@@ -550,11 +535,12 @@ private fun MinimalWatchFaceScreen(
 ) {
     var nowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
+    // Update only once per minute on the minute boundary — zero per-second recompositions.
     LaunchedEffect(Unit) {
         while (true) {
             nowMillis = System.currentTimeMillis()
-            val sleepMs = 1000L - (nowMillis % 1000L)
-            delay(sleepMs.coerceIn(100L, 1000L))
+            val sleepMs = 60_000L - (nowMillis % 60_000L)
+            delay(sleepMs.coerceIn(1_000L, 60_000L))
         }
     }
 
@@ -564,23 +550,18 @@ private fun MinimalWatchFaceScreen(
     val zonedNow = Instant.ofEpochMilli(nowMillis).atZone(zone)
     val clockText = timeFormatter.format(zonedNow)
     val dateText = dateFormatter.format(zonedNow).uppercase(Locale.US)
-    val currentSecond = zonedNow.second
-
-    val breatheTransition = rememberInfiniteTransition(label = "subtle_ring")
-    val ringAlpha by breatheTransition.animateFloat(
-        initialValue = 0.78f,
-        targetValue = 0.35f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1600),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "ring_alpha"
-    )
 
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
+            .then(
+                if (state.isRecording) {
+                    Modifier.border(1.5.dp, Color(0xFF475569), CircleShape)
+                } else {
+                    Modifier
+                }
+            )
             .pointerInput(Unit) {
                 detectTapGestures(
                     onDoubleTap = { onToggleRecording() },
@@ -589,69 +570,7 @@ private fun MinimalWatchFaceScreen(
             },
         contentAlignment = Alignment.Center
     ) {
-        // Minimal watch-face bezel ticks + quiet silver active arc when recording
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val cx = size.width / 2f
-            val cy = size.height / 2f
-            val outerRadius = (size.minDimension / 2f) - 4.dp.toPx()
-
-            for (i in 0 until 60) {
-                val angleRad = ((i * 6.0) - 90.0) * (PI / 180.0)
-                val isMajor = i % 5 == 0
-                val tickLen = if (isMajor) 7.dp.toPx() else 3.5.dp.toPx()
-                val innerRadius = outerRadius - tickLen
-                val start = Offset(
-                    x = cx + (innerRadius * cos(angleRad)).toFloat(),
-                    y = cy + (innerRadius * sin(angleRad)).toFloat()
-                )
-                val end = Offset(
-                    x = cx + (outerRadius * cos(angleRad)).toFloat(),
-                    y = cy + (outerRadius * sin(angleRad)).toFloat()
-                )
-                val isSecondTick = i == currentSecond
-                val tickColor = when {
-                    isSecondTick && !state.isRecording -> Color(0xFF475569)
-                    isMajor -> Color(0xFF262D38)
-                    else -> Color(0xFF151921)
-                }
-                drawLine(
-                    color = tickColor,
-                    start = start,
-                    end = end,
-                    strokeWidth = if (isMajor) 1.5.dp.toPx() else 1.dp.toPx(),
-                    cap = StrokeCap.Round
-                )
-            }
-
-            if (state.isRecording) {
-                // Calm cool-silver seconds sweep arc (resembles a minimalist watch second hand)
-                val sweepSeconds = ((state.elapsedMs / 1000L) % 60L).toFloat()
-                val sweepAngle = (sweepSeconds / 60f) * 360f
-                val inset = 3.dp.toPx()
-                val arcSize = Size(size.width - inset * 2f, size.height - inset * 2f)
-
-                drawArc(
-                    color = Color(0xFF334155).copy(alpha = 0.45f),
-                    startAngle = -90f,
-                    sweepAngle = 360f,
-                    useCenter = false,
-                    topLeft = Offset(inset, inset),
-                    size = arcSize,
-                    style = Stroke(width = 1.5.dp.toPx())
-                )
-                drawArc(
-                    color = Color(0xFFCBD5E1).copy(alpha = ringAlpha),
-                    startAngle = -90f,
-                    sweepAngle = if (sweepAngle < 6f) 6f else sweepAngle,
-                    useCenter = false,
-                    topLeft = Offset(inset, inset),
-                    size = arcSize,
-                    style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round)
-                )
-            }
-        }
-
-        // Center clock typography (pure watch-face composition)
+        // Center clock typography (pure static OLED composition)
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -659,7 +578,7 @@ private fun MinimalWatchFaceScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.SpaceBetween
         ) {
-            // Top: clean date (looks like any stock Wear OS digital face)
+            // Top: clean date
             Text(
                 text = dateText,
                 color = Color(0xFF64748B),
@@ -668,7 +587,7 @@ private fun MinimalWatchFaceScreen(
                 letterSpacing = 1.6.sp
             )
 
-            // Center: large minimalist time + understated status/timer line
+            // Center: large minimalist time + static low-power status line
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(
                     text = clockText,
@@ -689,17 +608,20 @@ private fun MinimalWatchFaceScreen(
                         Box(
                             modifier = Modifier
                                 .size(5.dp)
-                                .alpha(ringAlpha)
                                 .clip(CircleShape)
                                 .background(Color(0xFF94A3B8))
                         )
                         Spacer(modifier = Modifier.width(5.dp))
                         Text(
-                            text = NotificationHelper.formatElapsed(state.elapsedMs),
+                            text = if (state.ambientState == AmbientState.SPEAKING) {
+                                "AMBIENT · REC"
+                            } else {
+                                "REC · #${state.activeChunkSeq + 1}"
+                            },
                             color = Color(0xFF94A3B8),
-                            fontSize = 12.sp,
+                            fontSize = 11.sp,
                             fontWeight = FontWeight.Normal,
-                            style = TextStyle(fontFeatureSettings = "tnum")
+                            letterSpacing = 1.2.sp
                         )
                     }
                 } else if (state.ambientState == AmbientState.LISTENING) {

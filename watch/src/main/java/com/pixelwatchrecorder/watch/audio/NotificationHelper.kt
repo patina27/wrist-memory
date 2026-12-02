@@ -45,12 +45,10 @@ object NotificationHelper {
 
     fun buildRecordingNotification(
         context: Context,
-        elapsedText: String,
+        startedAtEpochMs: Long,
         consentMode: ConsentMode,
         chunkSeq: Int
     ): Notification {
-        ensureChannels(context)
-
         val openAppIntent = PendingIntent.getActivity(
             context,
             10,
@@ -73,8 +71,11 @@ object NotificationHelper {
 
         return NotificationCompat.Builder(context, CHANNEL_RECORDING)
             .setSmallIcon(R.drawable.ic_mic)
-            .setContentTitle("REC • $elapsedText")
-            .setContentText("$modeLabel (chunk #${chunkSeq + 1}) — Tap Stop to finish")
+            .setContentTitle("Recording")
+            .setContentText("$modeLabel · chunk #${chunkSeq + 1}")
+            .setWhen(startedAtEpochMs)
+            .setShowWhen(true)
+            .setUsesChronometer(true)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)

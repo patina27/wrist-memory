@@ -35,7 +35,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Offline-first microphone Foreground Service supporting two mutually exclusive modes:
- * 1. Manual recording: 48 kbps mono AAC-LC (.m4a) @ 24 kHz with 15-min rotating chunks & 2h ceiling.
+ * 1. Manual recording: 32 kbps mono AAC-LC (.m4a) @ 16 kHz with 15-min rotating chunks,
+ *    event-driven timers (no 1 Hz polling), native chronometer notification, deferred upload
+ *    until Stop to avoid mid-recording radio wakeups, and 2h safety ceiling.
  * 2. Smart Ambient VAD (off by default, consent-gated): 16 kHz mono local VAD with 2s pre-roll
  *    ring buffer, lazy AAC-LC encoding only during speech, 45s silence auto-split into sessions,
  *    <=20% / charging battery guard, and empirical battery drain measurement.
@@ -54,6 +56,7 @@ class RecordingForegroundService : Service() {
     private var sessionId: String? = null
     private var chunkSeq = 0
     private var sessionStartElapsedMs = 0L
+    private var sessionStartEpochMs = 0L
     private var chunkStartElapsedMs = 0L
     private var consentMode: ConsentMode = ConsentMode.CONVERSATION
     private var currentChunkFile: File? = null
@@ -75,33 +78,29 @@ class RecordingForegroundService : Service() {
     private var batteryStartElapsedMs = 0L
     private var batteryModeLabel = "Manual"
 
-    private val tickerRunnable = object : Runnable {
+    private val rotateChunkRunnable = object : Runnable {
         override fun run() {
             if (!isRecording) return
-            val now = SystemClock.elapsedRealtime()
-            val sessionElapsed = now - sessionStartElapsedMs
-            val chunkElapsed = now - chunkStartElapsedMs
-
-            // Auto-stop at 2-hour safety ceiling
-            if (sessionElapsed >= MAX_SESSION_DURATION_MS) {
-                Log.i(TAG, "Reached 2-hour auto-stop limit; stopping recording")
-                vibrateBrief(250L)
-                stopRecording(notice = "Auto-stopped at 2h limit")
-                NotificationHelper.postAutoStopNotification(this@RecordingForegroundService)
-                return
+            rotateChunk()
+            if (isRecording) {
+                handler.postDelayed(this, CHUNK_DURATION_MS)
             }
+        }
+    }
 
-            // Rotate chunk every 15 minutes
-            if (chunkElapsed >= CHUNK_DURATION_MS) {
-                rotateChunk()
-            }
+    private val autoStopRunnable = Runnable {
+        if (!isRecording) return@Runnable
+        Log.i(TAG, "Reached 2-hour auto-stop limit; stopping recording")
+        vibrateBrief(250L)
+        stopRecording(notice = "Auto-stopped at 2h limit")
+        NotificationHelper.postAutoStopNotification(this@RecordingForegroundService)
+    }
 
-            if ((sessionElapsed / 1000L) % 60L == 0L && sessionElapsed > 0L) {
-                sampleBatteryStats(persist = true)
-            }
-
-            updateLiveUiAndNotification(sessionElapsed)
-            handler.postDelayed(this, 1000L)
+    private val batterySampleRunnable = object : Runnable {
+        override fun run() {
+            if (!isRecording) return
+            sampleBatteryStats(persist = true)
+            handler.postDelayed(this, MANUAL_BATTERY_SAMPLE_INTERVAL_MS)
         }
     }
 
@@ -175,6 +174,7 @@ class RecordingForegroundService : Service() {
         super.onCreate()
         ledger = ChunkLedger(filesDir)
         prefs = WatchPreferences(this)
+        NotificationHelper.ensureChannels(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -222,11 +222,12 @@ class RecordingForegroundService : Service() {
         sessionId = UUID.randomUUID().toString()
         chunkSeq = 0
         sessionStartElapsedMs = SystemClock.elapsedRealtime()
+        sessionStartEpochMs = System.currentTimeMillis()
 
-        // Start foreground immediately with microphone FGS type
+        // Start foreground immediately with microphone FGS type and native chronometer
         val notification = NotificationHelper.buildRecordingNotification(
             context = this,
-            elapsedText = "00:00",
+            startedAtEpochMs = sessionStartEpochMs,
             consentMode = mode,
             chunkSeq = 0
         )
@@ -262,8 +263,10 @@ class RecordingForegroundService : Service() {
         RecorderTileService.requestUpdate(this)
         RecorderComplicationService.requestUpdate(this)
 
-        handler.removeCallbacks(tickerRunnable)
-        handler.postDelayed(tickerRunnable, 1000L)
+        cancelManualTimers()
+        handler.postDelayed(rotateChunkRunnable, CHUNK_DURATION_MS)
+        handler.postDelayed(autoStopRunnable, MAX_SESSION_DURATION_MS)
+        handler.postDelayed(batterySampleRunnable, MANUAL_BATTERY_SAMPLE_INTERVAL_MS)
     }
 
     private fun startNextChunkRecorder(): Boolean {
@@ -318,19 +321,29 @@ class RecordingForegroundService : Service() {
         val chunkElapsed = (SystemClock.elapsedRealtime() - chunkStartElapsedMs).coerceAtLeast(1000L)
 
         stopAndReleaseRecorder()
+        // Persist finalized chunk locally; defer network upload until Stop to keep radio off while recording.
         ledger.finalizeChunk(
             sessionId = sid,
             seq = completedSeq,
             durationMs = chunkElapsed,
             isFinal = false
         )
-        UploadScheduler.enqueue(this)
 
         chunkSeq += 1
         if (!startNextChunkRecorder()) {
             stopRecording(notice = "Stopped on rotation error")
         } else {
+            val sessionElapsed = (SystemClock.elapsedRealtime() - sessionStartElapsedMs).coerceAtLeast(0L)
+            RecorderStateStore.updateRecording(
+                isRecording = true,
+                sessionId = sid,
+                chunkSeq = chunkSeq,
+                elapsedMs = sessionElapsed,
+                consentMode = consentMode
+            )
+            updateRecordingChunkNotification()
             RecorderStateStore.refreshFromDisk(this)
+            RecorderTileService.requestUpdate(this)
         }
     }
 
@@ -339,7 +352,7 @@ class RecordingForegroundService : Service() {
     }
 
     private fun stopRecordingInternal(notice: String?, stopService: Boolean) {
-        handler.removeCallbacks(tickerRunnable)
+        cancelManualTimers()
 
         val sid = sessionId
         val wasActive = isRecording
@@ -729,28 +742,23 @@ class RecordingForegroundService : Service() {
         runCatching { recorder.release() }
     }
 
-    private fun updateLiveUiAndNotification(sessionElapsedMs: Long) {
-        RecorderStateStore.updateRecording(
-            isRecording = true,
-            sessionId = sessionId,
-            chunkSeq = chunkSeq,
-            elapsedMs = sessionElapsedMs,
-            consentMode = consentMode
-        )
+    private fun cancelManualTimers() {
+        handler.removeCallbacks(rotateChunkRunnable)
+        handler.removeCallbacks(autoStopRunnable)
+        handler.removeCallbacks(batterySampleRunnable)
+    }
 
-        // Update notification text every 5 seconds to conserve battery
-        if ((sessionElapsedMs / 1000L) % 5L == 0L) {
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
-            nm.notify(
-                NotificationHelper.NOTIFICATION_ID_RECORDING,
-                NotificationHelper.buildRecordingNotification(
-                    context = this,
-                    elapsedText = NotificationHelper.formatElapsed(sessionElapsedMs),
-                    consentMode = consentMode,
-                    chunkSeq = chunkSeq
-                )
+    private fun updateRecordingChunkNotification() {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.notify(
+            NotificationHelper.NOTIFICATION_ID_RECORDING,
+            NotificationHelper.buildRecordingNotification(
+                context = this,
+                startedAtEpochMs = sessionStartEpochMs,
+                consentMode = consentMode,
+                chunkSeq = chunkSeq
             )
-        }
+        )
     }
 
     private fun acquireWakeLock(timeoutMs: Long = MAX_SESSION_DURATION_MS + 5 * 60 * 1000L) {
@@ -793,7 +801,7 @@ class RecordingForegroundService : Service() {
     }
 
     override fun onDestroy() {
-        handler.removeCallbacks(tickerRunnable)
+        cancelManualTimers()
         handler.removeCallbacks(ambientTickerRunnable)
         if (isRecording) {
             stopRecordingInternal(notice = "Recording ended", stopService = false)
@@ -817,13 +825,14 @@ class RecordingForegroundService : Service() {
         const val ACTION_STOP_AMBIENT = "com.pixelwatchrecorder.watch.action.STOP_AMBIENT"
         const val EXTRA_CONSENT_MODE = "consent_mode"
 
-        // 48 kbps mono AAC-LC @ 24 kHz (~21.6 MB/hr — crisp speech, tiny upload)
-        const val AUDIO_BITRATE_BPS = 48_000
-        const val AUDIO_SAMPLE_RATE_HZ = 24_000
+        // 32 kbps mono AAC-LC @ 16 kHz (~14.4 MB/hr — crisp speech ASR, lower CPU & radio cost)
+        const val AUDIO_BITRATE_BPS = 32_000
+        const val AUDIO_SAMPLE_RATE_HZ = 16_000
 
         // 15-minute rotating chunks, 2-hour auto-stop safety ceiling for manual mode
         const val CHUNK_DURATION_MS = 15L * 60L * 1000L
         const val MAX_SESSION_DURATION_MS = 2L * 60L * 60L * 1000L
+        const val MANUAL_BATTERY_SAMPLE_INTERVAL_MS = 5L * 60L * 1000L
         // 10-hour safety ceiling for Ambient VAD (battery guard <=20% stops earlier if needed)
         const val AMBIENT_MAX_WAKELOCK_MS = 10L * 60L * 60L * 1000L
 

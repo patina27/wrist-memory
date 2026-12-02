@@ -22,7 +22,6 @@ import com.google.common.util.concurrent.ListenableFuture
 import com.pixelwatchrecorder.watch.R
 import com.pixelwatchrecorder.watch.audio.AmbientState
 import com.pixelwatchrecorder.watch.audio.BatteryMonitor
-import com.pixelwatchrecorder.watch.audio.NotificationHelper
 import com.pixelwatchrecorder.watch.data.ChunkLedger
 import com.pixelwatchrecorder.watch.data.RecorderStateStore
 import com.pixelwatchrecorder.watch.data.RecorderUiState
@@ -114,9 +113,8 @@ class RecorderTileService : TileService() {
 
         val tile = TileBuilders.Tile.Builder()
             .setResourcesVersion(RESOURCES_VERSION)
-            .setFreshnessIntervalMillis(
-                if (ui.recordActive || ui.ambientActive) 15_000L else 300_000L
-            )
+            // Push-only updates via RecorderTileService.requestUpdate() to avoid background polling wakeups.
+            .setFreshnessIntervalMillis(0L)
             .setTileTimeline(TimelineBuilders.Timeline.fromLayoutElement(root))
             .build()
 
@@ -189,8 +187,8 @@ class RecorderTileService : TileService() {
             val battSuffix = batteryPct?.let { " · $it%" } ?: ""
             return when {
                 state.ambientState == AmbientState.SPEAKING -> TilePresentation(
-                    primaryLabel = "· ${NotificationHelper.formatElapsed(state.elapsedMs)}",
-                    secondaryLabel = "Ambient · ${state.ambientClipsSaved} saved",
+                    primaryLabel = "Ambient · Rec",
+                    secondaryLabel = "${state.ambientClipsSaved} saved",
                     chipLabel = "Open$battSuffix",
                     recordActive = true,
                     ambientActive = true
@@ -207,7 +205,7 @@ class RecorderTileService : TileService() {
                     ambientActive = true
                 )
                 state.isRecording -> TilePresentation(
-                    primaryLabel = "· ${NotificationHelper.formatElapsed(state.elapsedMs)}",
+                    primaryLabel = "Recording",
                     secondaryLabel = "${state.consentMode.label} · #${state.activeChunkSeq + 1}",
                     chipLabel = "Open$battSuffix",
                     recordActive = true,

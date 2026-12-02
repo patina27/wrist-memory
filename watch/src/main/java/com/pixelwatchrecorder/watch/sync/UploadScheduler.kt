@@ -18,8 +18,8 @@ object UploadScheduler {
         val networkType = if (prefs.lteFallbackEnabled) {
             NetworkType.CONNECTED
         } else {
-            // Wi-Fi / Bluetooth proxy preferred; worker also double-checks transport type
-            NetworkType.CONNECTED
+            // Avoid waking the worker on cellular-only links when LTE fallback is disabled
+            NetworkType.UNMETERED
         }
 
         val constraints = Constraints.Builder()

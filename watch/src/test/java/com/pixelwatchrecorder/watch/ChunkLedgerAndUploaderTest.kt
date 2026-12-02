@@ -3,6 +3,7 @@ package com.pixelwatchrecorder.watch
 import com.pixelwatchrecorder.watch.audio.AmbientState
 import com.pixelwatchrecorder.watch.audio.AmbientVadEngine
 import com.pixelwatchrecorder.watch.audio.BatteryMonitor
+import com.pixelwatchrecorder.watch.audio.RecordingForegroundService
 import com.pixelwatchrecorder.watch.audio.VadAction
 import com.pixelwatchrecorder.watch.audio.WristTwistStateMachine
 import com.pixelwatchrecorder.watch.complication.RecorderComplicationService
@@ -300,9 +301,12 @@ class ChunkLedgerAndUploaderTest {
             activeChunkSeq = 0
         )
         val recTile = RecorderTileService.resolveTilePresentation(recState, synced, 80)
+        assertEquals("Recording", recTile.primaryLabel)
         assertTrue(recTile.recordActive)
         assertFalse(recTile.ambientActive)
         assertTrue(recTile.secondaryLabel.startsWith("Solo"))
+        assertEquals(16_000, RecordingForegroundService.AUDIO_SAMPLE_RATE_HZ)
+        assertEquals(32_000, RecordingForegroundService.AUDIO_BITRATE_BPS)
 
         val recComp = RecorderComplicationService.resolveComplicationPresentation(recState, synced)
         assertTrue(recComp.isActive)

@@ -102,7 +102,8 @@ class WristGestureDetector(
         isRegistered = sensorManager.registerListener(
             this,
             gyroSensor,
-            SensorManager.SENSOR_DELAY_GAME
+            SensorManager.SENSOR_DELAY_UI,
+            GYRO_BATCH_LATENCY_US
         )
         Log.d(TAG, "WristGestureDetector started=$isRegistered")
     }
@@ -128,5 +129,6 @@ class WristGestureDetector(
 
     companion object {
         private const val TAG = "WristGestureDetector"
+        private const val GYRO_BATCH_LATENCY_US = 100_000
     }
 }
