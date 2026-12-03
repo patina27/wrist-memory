@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import worker from "../src/index";
 import { sha256Hex } from "../src/lib/crypto";
 import { hybridSearch } from "../src/lib/search";
+import { isUnfinalizedMp4 } from "../src/providers/transcription";
 import { runSessionPipeline } from "../src/workflow/processSession";
 import type {
   Env,
@@ -715,5 +716,141 @@ describe("Chunk ingest, Workflow pipeline, EN+ZH hybrid search, and retention", 
       ctx
     );
     expect(await mdRes.text()).toContain("## Detailed Notes");
+  });
+
+  it("skips unfinalized moov-less MP4 tail chunks instead of failing valid multi-chunk sessions", async () => {
+    const { env: vecEnv } = createInMemoryVectorEnv(typedEnv);
+    const { ctx } = makeExecutionCtx();
+
+    // Build realistic ISO BMFF headers: ftyp(24) + free(16) + open mdat(size=1, extSize=0)
+    const makeMp4Box = (type: string, payloadLen: number, sizeOverride?: number) => {
+      const total = 8 + payloadLen;
+      const buf = new Uint8Array(total);
+      const dv = new DataView(buf.buffer);
+      dv.setUint32(0, sizeOverride ?? total, false);
+      for (let i = 0; i < 4; i++) buf[4 + i] = type.charCodeAt(i);
+      return buf;
+    };
+    const concat = (...parts: Uint8Array[]) => {
+      const out = new Uint8Array(parts.reduce((s, p) => s + p.byteLength, 0));
+      let off = 0;
+      for (const p of parts) {
+        out.set(p, off);
+        off += p.byteLength;
+      }
+      return out;
+    };
+
+    const unfinalizedMp4 = concat(
+      makeMp4Box("ftyp", 16),
+      makeMp4Box("free", 8),
+      makeMp4Box("mdat", 32, 1) // 64-bit extSize is 0 -> unclosed mdat, no moov
+    );
+    const validMp4 = concat(
+      makeMp4Box("ftyp", 16),
+      makeMp4Box("mdat", 32),
+      makeMp4Box("moov", 16)
+    );
+
+    expect(isUnfinalizedMp4(unfinalizedMp4)).toBe(true);
+    expect(isUnfinalizedMp4(validMp4)).toBe(false);
+    expect(isUnfinalizedMp4(new TextEncoder().encode("not an mp4"))).toBe(false);
+
+    // Seed a 2-chunk session: chunk 0 already transcribed, chunk 1 is a crash-salvaged moov-less tail
+    await vecEnv.AUDIO_BUCKET.put("audio/sess-salvage-01/0000.m4a", validMp4);
+    await vecEnv.AUDIO_BUCKET.put("audio/sess-salvage-01/0001.m4a", unfinalizedMp4);
+    const now = "2026-12-01T05:26:06.000Z";
+    await vecEnv.DB.batch([
+      vecEnv.DB.prepare(
+        `INSERT INTO sessions (id, title, status, consent_mode, source, template, total_chunks, duration_ms, recorded_at, created_at, updated_at)
+         VALUES ('sess-salvage-01', 'Untitled Recording', 'error', 'conversation', 'watch', 'meeting', 2, 901000, ?, ?, ?)`
+      ).bind(now, now, now),
+      vecEnv.DB.prepare(
+        `INSERT INTO chunks (session_id, seq, r2_key, sha256, size_bytes, content_type, chunk_start_ms, duration_ms, status, created_at)
+         VALUES ('sess-salvage-01', 0, 'audio/sess-salvage-01/0000.m4a', ?, ?, 'audio/mp4', 0, 900000, 'transcribed', ?)`
+      ).bind(await sha256Hex(validMp4), validMp4.byteLength, now),
+      vecEnv.DB.prepare(
+        `INSERT INTO chunks (session_id, seq, r2_key, sha256, size_bytes, content_type, chunk_start_ms, duration_ms, status, created_at)
+         VALUES ('sess-salvage-01', 1, 'audio/sess-salvage-01/0001.m4a', ?, ?, 'audio/mp4', 900000, 1000, 'uploaded', ?)`
+      ).bind(await sha256Hex(unfinalizedMp4), unfinalizedMp4.byteLength, now),
+      vecEnv.DB.prepare(
+        `INSERT INTO speakers (session_id, speaker_id, display_name) VALUES ('sess-salvage-01', 'speaker_0', 'Speaker 1')`
+      ),
+      vecEnv.DB.prepare(
+        `INSERT INTO utterances (session_id, chunk_seq, chunk_offset_ms, start_ms, end_ms, speaker_id, speaker_label, text, language)
+         VALUES ('sess-salvage-01', 0, 1000, 1000, 5000, 'speaker_0', 'Speaker 1', 'Valid first 15 minutes of recording.', 'en')`
+      ),
+    ]);
+
+    let sttCalls = 0;
+    const spyAsr: TranscriptionProvider = {
+      name: "spy-asr",
+      async transcribe() {
+        sttCalls++;
+        throw new Error("Should not call STT for unfinalized moov-less MP4");
+      },
+    };
+    const stubLlm: LlmProvider = {
+      name: "stub-llm",
+      async summarize() {
+        return {
+          title: "Recovered Recording",
+          languageTags: ["en"],
+          overview: "Recovered from valid chunks despite corrupted tail.",
+          keyPoints: ["First chunk preserved"],
+          decisions: [],
+          actionItems: [],
+          speakerReconciliation: {},
+          model: "stub-llm",
+        };
+      },
+    };
+
+    const res = await runSessionPipeline(
+      vecEnv,
+      { sessionId: "sess-salvage-01" },
+      undefined,
+      { transcriptionProvider: spyAsr, llmProvider: stubLlm }
+    );
+    expect(sttCalls).toBe(0);
+    expect(res.utteranceCount).toBe(1);
+
+    const detailRes = await worker.fetch(
+      new Request("https://memory.example.com/api/sessions/sess-salvage-01"),
+      vecEnv,
+      ctx
+    );
+    const detail = (await detailRes.json()) as {
+      session: { status: string; title: string };
+      chunks: Array<{ seq: number; status: string; audioUrl: string | null }>;
+    };
+    expect(detail.session.status).toBe("ready");
+    expect(detail.session.title).toBe("Recovered Recording");
+    expect(detail.chunks[0].status).toBe("transcribed");
+    expect(detail.chunks[0].audioUrl).toBeTruthy();
+    expect(detail.chunks[1].status).toBe("error");
+    expect(detail.chunks[1].audioUrl).toBeNull();
+
+    // A single-chunk session whose only chunk is unfinalized must still fail with a clear error
+    await vecEnv.AUDIO_BUCKET.put("audio/sess-only-corrupt/0000.m4a", unfinalizedMp4);
+    await vecEnv.DB.batch([
+      vecEnv.DB.prepare(
+        `INSERT INTO sessions (id, title, status, consent_mode, source, template, total_chunks, duration_ms, recorded_at, created_at, updated_at)
+         VALUES ('sess-only-corrupt', 'Untitled', 'uploading', 'solo', 'watch', 'meeting', 1, 1000, ?, ?, ?)`
+      ).bind(now, now, now),
+      vecEnv.DB.prepare(
+        `INSERT INTO chunks (session_id, seq, r2_key, sha256, size_bytes, content_type, chunk_start_ms, duration_ms, status, created_at)
+         VALUES ('sess-only-corrupt', 0, 'audio/sess-only-corrupt/0000.m4a', ?, ?, 'audio/mp4', 0, 1000, 'uploaded', ?)`
+      ).bind(await sha256Hex(unfinalizedMp4), unfinalizedMp4.byteLength, now),
+    ]);
+
+    await expect(
+      runSessionPipeline(
+        vecEnv,
+        { sessionId: "sess-only-corrupt" },
+        undefined,
+        { transcriptionProvider: spyAsr, llmProvider: stubLlm }
+      )
+    ).rejects.toThrow(/missing moov atom/i);
   });
 });

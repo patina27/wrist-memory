@@ -173,7 +173,7 @@ apiRoutes.get("/api/sessions/:id", async (c) => {
       status: ch.status,
       audioDeleted: ch.audio_deleted === 1,
       audioUrl:
-        ch.audio_deleted === 0
+        ch.audio_deleted === 0 && ch.status !== "error"
           ? await buildSignedAudioUrl(baseUrl, secret, id, ch.seq, 3600)
           : null,
     }))

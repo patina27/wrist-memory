@@ -240,6 +240,63 @@ type Uint8ArrayWithToBase64 = Uint8Array & {
   toBase64?: () => string;
 };
 
+export class MalformedAudioError extends Error {
+  readonly isMalformedAudio = true;
+
+  constructor(message: string) {
+    super(message);
+    this.name = "MalformedAudioError";
+  }
+}
+
+function readAscii4(bytes: Uint8Array, offset: number): string {
+  return String.fromCharCode(
+    bytes[offset],
+    bytes[offset + 1],
+    bytes[offset + 2],
+    bytes[offset + 3]
+  );
+}
+
+/**
+ * Detects an unfinalized MP4/M4A file (e.g. Android MediaRecorder killed before stop())
+ * that begins with a valid `ftyp` box but has no `moov` (or fragmented `moof`) box.
+ * Non-MP4 inputs return false.
+ */
+export function isUnfinalizedMp4(input: ArrayBuffer | Uint8Array): boolean {
+  const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+  if (bytes.byteLength < 12) return false;
+  if (readAscii4(bytes, 4) !== "ftyp") return false;
+
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let pos = 0;
+  let boxesSeen = 0;
+  while (pos + 8 <= bytes.byteLength && boxesSeen < 1024) {
+    boxesSeen++;
+    let size = view.getUint32(pos, false);
+    const boxType = readAscii4(bytes, pos + 4);
+    if (boxType === "moov" || boxType === "moof") {
+      return false;
+    }
+    if (size === 0) {
+      break;
+    }
+    if (size === 1) {
+      if (pos + 16 > bytes.byteLength) break;
+      const hi = view.getUint32(pos + 8, false);
+      const lo = view.getUint32(pos + 12, false);
+      const extSize = hi * 0x100000000 + lo;
+      if (extSize < 16) break;
+      size = extSize;
+    } else if (size < 8) {
+      break;
+    }
+    pos += size;
+  }
+
+  return true;
+}
+
 function arrayBufferToBase64(buffer: ArrayBuffer): string {
   // Prefer native C++ Buffer (nodejs_compat) or ES2025 Uint8Array.toBase64 (~0.6-1ms vs ~77ms for String.fromCharCode+btoa on 5.5MB chunks)
   const nodeBuffer = (globalThis as { Buffer?: NodeBufferStatic }).Buffer;
@@ -375,22 +432,42 @@ export class OpenRouterTranscriptionProvider implements TranscriptionProvider {
     };
 
     let response = await sendRequest(bodyMeta);
+    let lastErrText = "";
 
-    // Some STT models reject keyterms or top-level diarize with 400; retry cleanly without unsupported extras
-    if (response.status === 400 && (bodyMeta.keyterms || bodyMeta.diarize)) {
-      const fallbackMeta = { ...bodyMeta };
-      if (fallbackMeta.keyterms) {
-        delete fallbackMeta.keyterms;
-        response = await sendRequest(fallbackMeta);
+    if (response.status === 400) {
+      lastErrText = await response.text();
+      if (/malformed audio|unsupported or malformed/i.test(lastErrText)) {
+        throw new MalformedAudioError(
+          `OpenRouter STT failed (400): ${lastErrText}`
+        );
       }
-      if (response.status === 400 && fallbackMeta.diarize) {
-        delete fallbackMeta.diarize;
-        response = await sendRequest(fallbackMeta);
+
+      // Some STT models reject keyterms or top-level diarize with 400; retry cleanly without unsupported extras
+      if (bodyMeta.keyterms || bodyMeta.diarize) {
+        const fallbackMeta = { ...bodyMeta };
+        if (fallbackMeta.keyterms) {
+          delete fallbackMeta.keyterms;
+          response = await sendRequest(fallbackMeta);
+          lastErrText = response.ok ? "" : await response.text();
+        }
+        if (response.status === 400 && fallbackMeta.diarize) {
+          delete fallbackMeta.diarize;
+          response = await sendRequest(fallbackMeta);
+          lastErrText = response.ok ? "" : await response.text();
+        }
       }
     }
 
     if (!response.ok) {
-      const errText = await response.text();
+      const errText = lastErrText || (await response.text());
+      if (
+        response.status === 400 &&
+        /malformed audio|unsupported or malformed/i.test(errText)
+      ) {
+        throw new MalformedAudioError(
+          `OpenRouter STT failed (400): ${errText}`
+        );
+      }
       throw new Error(`OpenRouter STT failed (${response.status}): ${errText}`);
     }
 

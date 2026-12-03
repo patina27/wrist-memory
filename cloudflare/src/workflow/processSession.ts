@@ -26,6 +26,8 @@ import { createLlmProvider } from "../providers/llm";
 import {
   createTranscriptionProvider,
   inferLanguagesFromText,
+  isUnfinalizedMp4,
+  MalformedAudioError,
 } from "../providers/transcription";
 
 export interface StepRunner {
@@ -137,6 +139,8 @@ export async function runSessionPipeline(
         overrides.transcriptionProvider ?? createTranscriptionProvider(env);
       let trailingContext = "";
       let cumulativeOffsetMs = 0;
+      let transcribedChunkCount = 0;
+      const failedChunkReasons: string[] = [];
 
       for (const chunk of context.chunks) {
         const effectiveChunkStartMs =
@@ -176,6 +180,17 @@ export async function runSessionPipeline(
               return {
                 detectedLanguages: Array.from(langs),
                 trailingText: lastText,
+                succeeded: true,
+                errorReason: null as string | null,
+              };
+            }
+
+            if (chunk.status === "error" && !params.forceRetranscribe) {
+              return {
+                detectedLanguages: [] as string[],
+                trailingText: "",
+                succeeded: false,
+                errorReason: `Chunk ${chunk.seq} previously marked unreadable/corrupt`,
               };
             }
 
@@ -186,6 +201,21 @@ export async function runSessionPipeline(
               );
             }
             const audioBytes = await obj.arrayBuffer();
+
+            if (isUnfinalizedMp4(audioBytes)) {
+              const reason = `Chunk ${chunk.seq} is an unfinalized/malformed MP4 (missing moov atom)`;
+              await env.DB.prepare(
+                `UPDATE chunks SET status = 'error' WHERE session_id = ? AND seq = ?`
+              )
+                .bind(sessionId, chunk.seq)
+                .run();
+              return {
+                detectedLanguages: [] as string[],
+                trailingText: "",
+                succeeded: false,
+                errorReason: reason,
+              };
+            }
 
             const baseUrl = env.PUBLIC_BASE_URL || "";
             const signedAudioUrl = baseUrl.startsWith("https://")
@@ -198,14 +228,36 @@ export async function runSessionPipeline(
                 )
               : undefined;
 
-            const result = await asr.transcribe({
-              audioBytes,
-              contentType: chunk.content_type || "audio/mp4",
-              filename: `chunk_${String(chunk.seq).padStart(4, "0")}.m4a`,
-              signedAudioUrl,
-              customVocabulary: context.customVocabulary,
-              previousContext: trailingContext || undefined,
-            });
+            let result;
+            try {
+              result = await asr.transcribe({
+                audioBytes,
+                contentType: chunk.content_type || "audio/mp4",
+                filename: `chunk_${String(chunk.seq).padStart(4, "0")}.m4a`,
+                signedAudioUrl,
+                customVocabulary: context.customVocabulary,
+                previousContext: trailingContext || undefined,
+              });
+            } catch (err) {
+              const isMalformed =
+                err instanceof MalformedAudioError ||
+                (err instanceof Error &&
+                  /unsupported or malformed audio/i.test(err.message));
+              if (isMalformed) {
+                await env.DB.prepare(
+                  `UPDATE chunks SET status = 'error' WHERE session_id = ? AND seq = ?`
+                )
+                  .bind(sessionId, chunk.seq)
+                  .run();
+                return {
+                  detectedLanguages: [] as string[],
+                  trailingText: "",
+                  succeeded: false,
+                  errorReason: err instanceof Error ? err.message : String(err),
+                };
+              }
+              throw err;
+            }
 
             // Replace any prior utterances for this chunk idempotently (batched to minimize D1 RPCs)
             const oldRows = await env.DB.prepare(
@@ -308,9 +360,17 @@ export async function runSessionPipeline(
             return {
               detectedLanguages: result.detectedLanguages,
               trailingText: lastText,
+              succeeded: true,
+              errorReason: null as string | null,
             };
           }
         );
+
+        if (chunkResult.succeeded) {
+          transcribedChunkCount += 1;
+        } else if (chunkResult.errorReason) {
+          failedChunkReasons.push(chunkResult.errorReason);
+        }
 
         for (const lang of chunkResult.detectedLanguages) {
           detectedLanguages.add(lang);
@@ -318,6 +378,13 @@ export async function runSessionPipeline(
         if (chunkResult.trailingText) {
           trailingContext = chunkResult.trailingText;
         }
+      }
+
+      if (context.chunks.length > 0 && transcribedChunkCount === 0) {
+        throw new Error(
+          failedChunkReasons[0] ||
+            "All audio chunks were malformed or unreadable"
+        );
       }
     }
 
