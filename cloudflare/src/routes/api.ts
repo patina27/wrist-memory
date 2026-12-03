@@ -68,6 +68,9 @@ apiRoutes.get("/api/me", async (c) => {
 
 apiRoutes.get("/api/sessions", async (c) => {
   const status = c.req.query("status");
+  const folderRaw = (c.req.query("folder") || "inbox").toLowerCase();
+  const folder =
+    folderRaw === "junk" || folderRaw === "all" ? folderRaw : "inbox";
   const limit = Math.min(
     Math.max(Number.parseInt(c.req.query("limit") || "50", 10) || 50, 1),
     200
@@ -77,7 +80,17 @@ apiRoutes.get("/api/sessions", async (c) => {
     0
   );
 
-  const where = status ? "WHERE s.status = ?" : "";
+  const clauses: string[] = [];
+  const params: unknown[] = [];
+  if (status) {
+    clauses.push("s.status = ?");
+    params.push(status);
+  }
+  if (folder !== "all") {
+    clauses.push("s.folder = ?");
+    params.push(folder);
+  }
+  const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
   const sql = `
     SELECT
       s.*,
@@ -90,18 +103,23 @@ apiRoutes.get("/api/sessions", async (c) => {
     LIMIT ? OFFSET ?
   `;
 
-  const stmt = status
-    ? c.env.DB.prepare(sql).bind(status, limit, offset)
-    : c.env.DB.prepare(sql).bind(limit, offset);
-
-  const rows = await stmt.all<
-    SessionRow & {
-      summary_overview: string | null;
-      open_action_items: number;
-    }
-  >();
+  const [rows, junkCountRow] = await Promise.all([
+    c.env.DB.prepare(sql)
+      .bind(...params, limit, offset)
+      .all<
+        SessionRow & {
+          summary_overview: string | null;
+          open_action_items: number;
+        }
+      >(),
+    c.env.DB.prepare(
+      `SELECT COUNT(*) AS cnt FROM sessions WHERE folder = 'junk'`
+    ).first<{ cnt: number }>(),
+  ]);
 
   return c.json({
+    folder,
+    junkCount: junkCountRow?.cnt ?? 0,
     sessions: rows.results.map((r) => ({
       id: r.id,
       title: r.title,
@@ -113,6 +131,8 @@ apiRoutes.get("/api/sessions", async (c) => {
       durationMs: r.duration_ms,
       totalChunks: r.total_chunks,
       audioDeleted: r.audio_deleted === 1,
+      folder: r.folder || "inbox",
+      junkReason: r.junk_reason ?? null,
       errorMessage: r.error_message,
       recordedAt: r.recorded_at,
       createdAt: r.created_at,
@@ -191,6 +211,8 @@ apiRoutes.get("/api/sessions/:id", async (c) => {
       durationMs: session.duration_ms,
       totalChunks: session.total_chunks,
       audioDeleted: session.audio_deleted === 1,
+      folder: session.folder || "inbox",
+      junkReason: session.junk_reason ?? null,
       errorMessage: session.error_message,
       recordedAt: session.recorded_at,
       createdAt: session.created_at,
@@ -240,7 +262,12 @@ apiRoutes.get("/api/sessions/:id", async (c) => {
 
 apiRoutes.patch("/api/sessions/:id", async (c) => {
   const id = c.req.param("id");
-  const body = (await c.req.json()) as { title?: string; template?: string };
+  const body = (await c.req.json()) as {
+    title?: string;
+    template?: string;
+    folder?: "inbox" | "junk";
+    junkReason?: string | null;
+  };
   const updates: string[] = [];
   const params: unknown[] = [];
 
@@ -251,6 +278,17 @@ apiRoutes.patch("/api/sessions/:id", async (c) => {
   if (typeof body.template === "string" && body.template.trim()) {
     updates.push("template = ?");
     params.push(body.template.trim());
+  }
+  if (body.folder === "inbox" || body.folder === "junk") {
+    updates.push("folder = ?", "folder_locked = 1", "junk_reason = ?");
+    params.push(
+      body.folder,
+      body.folder === "junk"
+        ? (typeof body.junkReason === "string" && body.junkReason.trim()
+            ? body.junkReason.trim()
+            : "Moved to junk manually")
+        : null
+    );
   }
   if (updates.length === 0) {
     return c.json({ error: "no_fields_to_update" }, 400);
@@ -419,6 +457,18 @@ apiRoutes.get("/api/sessions/:id/export.md", async (c) => {
   });
 });
 
+apiRoutes.delete("/api/sessions/junk", async (c) => {
+  const junkRows = await c.env.DB.prepare(
+    `SELECT id FROM sessions WHERE folder = 'junk'`
+  ).all<{ id: string }>();
+
+  for (const row of junkRows.results) {
+    await deleteSessionCompletely(c.env, row.id);
+  }
+
+  return c.json({ ok: true, deletedCount: junkRows.results.length });
+});
+
 apiRoutes.delete("/api/sessions/:id/audio", async (c) => {
   const id = c.req.param("id");
   const result = await deleteSessionAudio(c.env, id);
@@ -509,6 +559,7 @@ apiRoutes.get("/api/search", async (c) => {
     startDate: c.req.query("start_date") || undefined,
     endDate: c.req.query("end_date") || undefined,
     topK: Number.parseInt(c.req.query("top_k") || "15", 10) || 15,
+    includeJunk: c.req.query("include_junk") === "true",
   });
 
   return c.json({ query: q, hits });
@@ -517,7 +568,7 @@ apiRoutes.get("/api/search", async (c) => {
 apiRoutes.get("/api/action-items", async (c) => {
   const status = c.req.query("status");
   const startDate = c.req.query("start_date");
-  const clauses: string[] = [];
+  const clauses: string[] = ["s.folder != 'junk'"];
   const params: unknown[] = [];
 
   if (status && ["open", "done", "dismissed"].includes(status)) {

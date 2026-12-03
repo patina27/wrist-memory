@@ -5,6 +5,8 @@ export type SessionStatus =
   | "ready"
   | "error";
 
+export type SessionFolder = "inbox" | "junk";
+
 export interface MeResponse {
   email: string;
   mcpUrl: string;
@@ -26,6 +28,8 @@ export interface SessionListItem {
   durationMs: number;
   totalChunks: number | null;
   audioDeleted: boolean;
+  folder: SessionFolder;
+  junkReason: string | null;
   errorMessage: string | null;
   recordedAt: string;
   summaryOverview: string | null;
@@ -131,17 +135,39 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   getMe: () => apiFetch<MeResponse>("/api/me"),
-  listSessions: (status?: string) =>
-    apiFetch<{ sessions: SessionListItem[] }>(
-      status ? `/api/sessions?status=${encodeURIComponent(status)}` : "/api/sessions"
-    ),
+  listSessions: (options?: {
+    status?: string;
+    folder?: "inbox" | "junk" | "all";
+  }) => {
+    const qs = new URLSearchParams();
+    if (options?.status) qs.set("status", options.status);
+    if (options?.folder) qs.set("folder", options.folder);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return apiFetch<{
+      folder: string;
+      junkCount: number;
+      sessions: SessionListItem[];
+    }>(`/api/sessions${suffix}`);
+  },
   getSession: (id: string) =>
     apiFetch<SessionDetailResponse>(`/api/sessions/${encodeURIComponent(id)}`),
-  updateSession: (id: string, body: { title?: string; template?: string }) =>
+  updateSession: (
+    id: string,
+    body: {
+      title?: string;
+      template?: string;
+      folder?: SessionFolder;
+      junkReason?: string | null;
+    }
+  ) =>
     apiFetch<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(id)}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
+    }),
+  emptyJunk: () =>
+    apiFetch<{ ok: boolean; deletedCount: number }>("/api/sessions/junk", {
+      method: "DELETE",
     }),
   renameSpeaker: (sessionId: string, speakerId: string, displayName: string) =>
     apiFetch<{ ok: boolean }>(

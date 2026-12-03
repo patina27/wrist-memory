@@ -1,23 +1,35 @@
 import migrationSql from "../migrations/0001_initial.sql?raw";
+import migration0002Sql from "../migrations/0002_session_folder.sql?raw";
 import type { Env } from "../src/types";
 
-/**
- * Applies the D1 initial schema and resets all tables cleanly between tests.
- */
-export async function resetDatabase(env: Env): Promise<void> {
-  // Split SQL statements cleanly (ignoring comments and PRAGMA)
-  const cleaned = migrationSql
+function splitSqlStatements(sql: string): string[] {
+  const cleaned = sql
     .split("\n")
     .filter((line) => !line.trim().startsWith("--"))
     .join("\n");
 
-  const statements = cleaned
+  return cleaned
     .split(";")
     .map((s) => s.trim())
     .filter((s) => s.length > 0 && !s.toUpperCase().startsWith("PRAGMA"));
+}
 
-  for (const stmt of statements) {
+/**
+ * Applies D1 migrations idempotently and resets all tables cleanly between tests.
+ */
+export async function resetDatabase(env: Env): Promise<void> {
+  for (const stmt of splitSqlStatements(migrationSql)) {
     await env.DB.prepare(stmt).run();
+  }
+  for (const stmt of splitSqlStatements(migration0002Sql)) {
+    try {
+      await env.DB.prepare(stmt).run();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!/duplicate column name/i.test(msg)) {
+        throw err;
+      }
+    }
   }
 
   await env.DB.batch([

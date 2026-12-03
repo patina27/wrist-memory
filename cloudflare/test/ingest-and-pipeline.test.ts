@@ -853,4 +853,182 @@ describe("Chunk ingest, Workflow pipeline, EN+ZH hybrid search, and retention", 
       )
     ).rejects.toThrow(/missing moov atom/i);
   });
+
+  it("auto-files empty/accidental recordings to junk, respects manual folder lock, excludes junk from search, and supports Empty Junk", async () => {
+    const { env: vecEnv } = createInMemoryVectorEnv(typedEnv);
+    const { ctx } = makeExecutionCtx();
+    const now = "2026-12-02T10:00:00.000Z";
+
+    // 1. Noise-only recording -> auto-filed to junk without calling LLM
+    const noiseBytes = new TextEncoder().encode("noise-audio");
+    await vecEnv.AUDIO_BUCKET.put("audio/sess-noise/0000.m4a", noiseBytes);
+    await vecEnv.DB.batch([
+      vecEnv.DB.prepare(
+        `INSERT INTO sessions (id, title, status, consent_mode, source, template, total_chunks, duration_ms, recorded_at, created_at, updated_at)
+         VALUES ('sess-noise', 'Untitled', 'uploading', 'solo', 'watch', 'meeting', 1, 5000, ?, ?, ?)`
+      ).bind(now, now, now),
+      vecEnv.DB.prepare(
+        `INSERT INTO chunks (session_id, seq, r2_key, sha256, size_bytes, content_type, chunk_start_ms, duration_ms, status, created_at)
+         VALUES ('sess-noise', 0, 'audio/sess-noise/0000.m4a', ?, ?, 'audio/mp4', 0, 5000, 'uploaded', ?)`
+      ).bind(await sha256Hex(noiseBytes), noiseBytes.byteLength, now),
+    ]);
+
+    let llmCalledForNoise = false;
+    await runSessionPipeline(
+      vecEnv,
+      { sessionId: "sess-noise" },
+      undefined,
+      {
+        transcriptionProvider: {
+          name: "noise-asr",
+          async transcribe() {
+            return {
+              provider: "noise-asr",
+              detectedLanguages: [],
+              segments: [
+                {
+                  speakerId: "speaker_0",
+                  speakerLabel: "Speaker 1",
+                  startMs: 0,
+                  endMs: 4000,
+                  text: "[rustling] [background noise]",
+                },
+              ],
+            };
+          },
+        },
+        llmProvider: {
+          name: "should-skip",
+          async summarize() {
+            llmCalledForNoise = true;
+            throw new Error("LLM should be skipped for empty/noise-only transcripts");
+          },
+        },
+      }
+    );
+    expect(llmCalledForNoise).toBe(false);
+
+    // 2. LLM-flagged accidental recording -> auto-filed to junk with junkReason
+    await vecEnv.DB.batch([
+      vecEnv.DB.prepare(
+        `INSERT INTO sessions (id, title, status, consent_mode, source, template, recorded_at, created_at, updated_at)
+         VALUES ('sess-pocket', 'Untitled', 'ready', 'conversation', 'watch', 'meeting', ?, ?, ?)`
+      ).bind(now, now, now),
+      vecEnv.DB.prepare(
+        `INSERT INTO speakers (session_id, speaker_id, display_name) VALUES ('sess-pocket', 'speaker_0', 'Speaker 1')`
+      ),
+      vecEnv.DB.prepare(
+        `INSERT INTO utterances (id, session_id, chunk_seq, chunk_offset_ms, start_ms, end_ms, speaker_id, speaker_label, text, language)
+         VALUES (9001, 'sess-pocket', 0, 0, 1000, 4000, 'speaker_0', 'Speaker 1', 'uh testing pocket accidental button press', 'en')`
+      ),
+      vecEnv.DB.prepare(
+        `INSERT INTO utterances_fts (indexed_text, speaker_label, session_id, utterance_id, start_ms)
+         VALUES ('uh testing pocket accidental button press', 'Speaker 1', 'sess-pocket', '9001', '1000')`
+      ),
+    ]);
+
+    const junkFlaggingLlm: LlmProvider = {
+      name: "junk-llm",
+      async summarize() {
+        return {
+          title: "Accidental Pocket Tap",
+          languageTags: ["en"],
+          overview: "Brief accidental recording.",
+          keyPoints: [],
+          decisions: [],
+          actionItems: [],
+          speakerReconciliation: {},
+          isJunk: true,
+          junkReason: "Accidental pocket recording",
+          model: "junk-llm",
+        };
+      },
+    };
+
+    await runSessionPipeline(
+      vecEnv,
+      { sessionId: "sess-pocket", reSummarizeOnly: true },
+      undefined,
+      { llmProvider: junkFlaggingLlm }
+    );
+
+    // Verify API listing separates inbox vs junk and reports junkCount = 2
+    const inboxRes = await worker.fetch(
+      new Request("https://memory.example.com/api/sessions"),
+      vecEnv,
+      ctx
+    );
+    const inboxJson = (await inboxRes.json()) as {
+      junkCount: number;
+      sessions: Array<{ id: string }>;
+    };
+    expect(inboxJson.sessions).toHaveLength(0);
+    expect(inboxJson.junkCount).toBe(2);
+
+    const junkRes = await worker.fetch(
+      new Request("https://memory.example.com/api/sessions?folder=junk"),
+      vecEnv,
+      ctx
+    );
+    const junkJson = (await junkRes.json()) as {
+      junkCount: number;
+      sessions: Array<{ id: string; folder: string; junkReason: string | null }>;
+    };
+    expect(junkJson.sessions).toHaveLength(2);
+    expect(
+      junkJson.sessions.find((s) => s.id === "sess-pocket")?.junkReason
+    ).toBe("Accidental pocket recording");
+
+    // Search excludes junk by default, includes it when include_junk=true
+    const searchDefault = await hybridSearch(vecEnv, { query: "pocket" });
+    expect(searchDefault).toHaveLength(0);
+    const searchWithJunk = await hybridSearch(vecEnv, {
+      query: "pocket",
+      includeJunk: true,
+    });
+    expect(searchWithJunk.some((h) => h.sessionId === "sess-pocket")).toBe(true);
+
+    // Manually restore sess-pocket to inbox -> sets folder_locked = 1, survives re-summarize
+    const restoreRes = await worker.fetch(
+      new Request("https://memory.example.com/api/sessions/sess-pocket", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ folder: "inbox" }),
+      }),
+      vecEnv,
+      ctx
+    );
+    expect(restoreRes.status).toBe(200);
+
+    await runSessionPipeline(
+      vecEnv,
+      { sessionId: "sess-pocket", reSummarizeOnly: true },
+      undefined,
+      { llmProvider: junkFlaggingLlm }
+    );
+
+    const pocketAfter = await vecEnv.DB.prepare(
+      `SELECT folder, folder_locked, junk_reason FROM sessions WHERE id = 'sess-pocket'`
+    ).first<{ folder: string; folder_locked: number; junk_reason: string | null }>();
+    expect(pocketAfter?.folder).toBe("inbox");
+    expect(pocketAfter?.folder_locked).toBe(1);
+    expect(pocketAfter?.junk_reason).toBeNull();
+
+    // Empty Junk permanently deletes sess-noise while keeping restored sess-pocket
+    const emptyRes = await worker.fetch(
+      new Request("https://memory.example.com/api/sessions/junk", {
+        method: "DELETE",
+      }),
+      vecEnv,
+      ctx
+    );
+    expect(emptyRes.status).toBe(200);
+    const emptyJson = (await emptyRes.json()) as { deletedCount: number };
+    expect(emptyJson.deletedCount).toBe(1);
+
+    const remainingIds = await vecEnv.DB.prepare(
+      `SELECT id FROM sessions`
+    ).all<{ id: string }>();
+    expect(remainingIds.results.map((r) => r.id)).toEqual(["sess-pocket"]);
+  });
 });

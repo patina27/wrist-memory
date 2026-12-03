@@ -5,6 +5,7 @@ import {
   formatDuration,
   type MeResponse,
   type SearchHit,
+  type SessionFolder,
   type SessionListItem,
 } from "./lib/api";
 import { ConsentBanner } from "./components/ConsentBanner";
@@ -17,6 +18,8 @@ type Tab = "library" | "import" | "settings";
 export const App: React.FC = () => {
   const [me, setMe] = useState<MeResponse | null>(null);
   const [tab, setTab] = useState<Tab>("library");
+  const [folder, setFolder] = useState<SessionFolder>("inbox");
+  const [junkCount, setJunkCount] = useState(0);
   const [sessions, setSessions] = useState<SessionListItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [selectedSession, setSelectedSession] = useState<{
@@ -28,15 +31,16 @@ export const App: React.FC = () => {
   const [searchHits, setSearchHits] = useState<SearchHit[] | null>(null);
   const [searching, setSearching] = useState(false);
 
-  const loadLibrary = async () => {
+  const loadLibrary = async (targetFolder: SessionFolder = folder) => {
     setLoading(true);
     try {
       const [meRes, sessRes] = await Promise.all([
         api.getMe(),
-        api.listSessions(),
+        api.listSessions({ folder: targetFolder }),
       ]);
       setMe(meRes);
       setSessions(sessRes.sessions);
+      setJunkCount(sessRes.junkCount ?? 0);
     } catch (err) {
       console.error("Failed to load library:", err);
     } finally {
@@ -45,8 +49,31 @@ export const App: React.FC = () => {
   };
 
   useEffect(() => {
-    loadLibrary();
-  }, []);
+    loadLibrary(folder);
+  }, [folder]);
+
+  const handleToggleFolder = async (
+    e: React.MouseEvent,
+    session: SessionListItem
+  ) => {
+    e.stopPropagation();
+    const nextFolder: SessionFolder =
+      session.folder === "junk" ? "inbox" : "junk";
+    await api.updateSession(session.id, { folder: nextFolder });
+    await loadLibrary(folder);
+  };
+
+  const handleEmptyJunk = async () => {
+    if (
+      !window.confirm(
+        `Permanently delete all ${junkCount} recording(s) in Junk (audio, transcripts, summaries, and vectors)?`
+      )
+    ) {
+      return;
+    }
+    await api.emptyJunk();
+    await loadLibrary("junk");
+  };
 
   const handleSearch = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -169,6 +196,43 @@ export const App: React.FC = () => {
             )}
           </form>
 
+          <div
+            className="row"
+            style={{ justifyContent: "space-between", alignItems: "center" }}
+          >
+            <div className="row">
+              <button
+                type="button"
+                className={`btn btn-sm ${folder === "inbox" ? "active" : ""}`}
+                onClick={() => {
+                  setSearchHits(null);
+                  setFolder("inbox");
+                }}
+              >
+                Inbox
+              </button>
+              <button
+                type="button"
+                className={`btn btn-sm ${folder === "junk" ? "active" : ""}`}
+                onClick={() => {
+                  setSearchHits(null);
+                  setFolder("junk");
+                }}
+              >
+                Junk{junkCount > 0 ? ` (${junkCount})` : ""}
+              </button>
+            </div>
+            {folder === "junk" && junkCount > 0 && (
+              <button
+                type="button"
+                className="btn btn-danger btn-sm"
+                onClick={handleEmptyJunk}
+              >
+                Empty Junk ({junkCount})
+              </button>
+            )}
+          </div>
+
           {searchHits !== null ? (
             <div className="stack">
               <div className="muted">
@@ -204,26 +268,39 @@ export const App: React.FC = () => {
           ) : loading ? (
             <div className="card muted">Loading recordings...</div>
           ) : sessions.length === 0 ? (
-            <div className="card stack">
-              <h2 className="section-title" style={{ margin: 0 }}>
-                No recordings yet
-              </h2>
-              <p className="muted" style={{ margin: 0 }}>
-                Record from your Pixel Watch 5 (one tap on the app, Tile, or
-                Complication), or import an audio/video file to get started.
-              </p>
-              <div className="row">
-                <button
-                  className="btn btn-primary"
-                  onClick={() => setTab("import")}
-                >
-                  Import Recording
-                </button>
-                <button className="btn" onClick={() => setTab("settings")}>
-                  Configure Watch Token & MCP
-                </button>
+            folder === "junk" ? (
+              <div className="card stack">
+                <h2 className="section-title" style={{ margin: 0 }}>
+                  Junk folder is empty
+                </h2>
+                <p className="muted" style={{ margin: 0 }}>
+                  Accidental recordings, silence, or low-value clips you move to
+                  Junk appear here and are excluded from search and daily
+                  digests.
+                </p>
               </div>
-            </div>
+            ) : (
+              <div className="card stack">
+                <h2 className="section-title" style={{ margin: 0 }}>
+                  No recordings yet
+                </h2>
+                <p className="muted" style={{ margin: 0 }}>
+                  Record from your Pixel Watch 5 (one tap on the app, Tile, or
+                  Complication), or import an audio/video file to get started.
+                </p>
+                <div className="row">
+                  <button
+                    className="btn btn-primary"
+                    onClick={() => setTab("import")}
+                  >
+                    Import Recording
+                  </button>
+                  <button className="btn" onClick={() => setTab("settings")}>
+                    Configure Watch Token & MCP
+                  </button>
+                </div>
+              </div>
+            )
           ) : (
             <div className="session-grid">
               {sessions.map((s) => (
@@ -234,7 +311,23 @@ export const App: React.FC = () => {
                 >
                   <div className="session-card-head">
                     <h2 className="session-title">{s.title}</h2>
-                    <span className={`badge badge-${s.status}`}>{s.status}</span>
+                    <div className="row" style={{ gap: 6, flexShrink: 0 }}>
+                      <span className={`badge badge-${s.status}`}>
+                        {s.status}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        title={
+                          s.folder === "junk"
+                            ? "Restore to Inbox"
+                            : "Move to Junk"
+                        }
+                        onClick={(e) => handleToggleFolder(e, s)}
+                      >
+                        {s.folder === "junk" ? "Restore" : "Junk"}
+                      </button>
+                    </div>
                   </div>
                   <div className="meta-row">
                     <span>{formatDate(s.recordedAt)}</span>
@@ -257,6 +350,17 @@ export const App: React.FC = () => {
                     )}
                     {s.audioDeleted && (
                       <span className="badge">Audio deleted</span>
+                    )}
+                    {s.folder === "junk" && s.junkReason && (
+                      <span
+                        className="badge"
+                        style={{
+                          borderColor: "rgba(245, 158, 11, 0.45)",
+                          color: "#fcd34d",
+                        }}
+                      >
+                        {s.junkReason}
+                      </span>
                     )}
                   </div>
                   {s.summaryOverview && (

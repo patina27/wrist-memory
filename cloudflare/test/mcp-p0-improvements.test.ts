@@ -118,5 +118,32 @@ describe("MCP timezone, since cursor, live daily roll-up, and people views", () 
     expect(alice.session_count).toBe(1);
     expect(alice.action_items[0].due_date).toBe("2026-11-30");
     expect(alice.recent_quotes[0].text).toContain("battery drain");
+
+    // Moving session to junk via MCP excludes it from default list/daily/people/action-items
+    const moveRes = await callMcpTool(typedEnv, "set_session_folder", {
+      session_id: "sess-pt-eve",
+      folder: "junk",
+      reason: "Test clip",
+    });
+    expect(moveRes.ok).toBe(true);
+    expect(moveRes.folder).toBe("junk");
+
+    const inboxList = await callMcpTool(typedEnv, "list_sessions", {});
+    expect(inboxList.count).toBe(0);
+
+    const junkList = await callMcpTool(typedEnv, "list_sessions", {
+      folder: "junk",
+    });
+    expect(junkList.count).toBe(1);
+    expect(junkList.sessions[0].junk_reason).toBe("Test clip");
+
+    const dailyAfterJunk = await callMcpTool(typedEnv, "get_daily_memory", {
+      date: "2026-11-29",
+    });
+    expect(dailyAfterJunk.session_count).toBe(0);
+    expect(dailyAfterJunk.skipped_junk_count).toBe(1);
+
+    const peopleAfterJunk = await callMcpTool(typedEnv, "list_people", {});
+    expect(peopleAfterJunk.count).toBe(0);
   });
 });

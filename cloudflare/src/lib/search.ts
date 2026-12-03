@@ -25,6 +25,7 @@ export interface SearchOptions {
   startDate?: string;
   endDate?: string;
   topK?: number;
+  includeJunk?: boolean;
 }
 
 export async function embedTexts(
@@ -62,6 +63,9 @@ export async function hybridSearch(
   const tz = getConfiguredTimezone(env.DEFAULT_TIMEZONE);
   const dateClauses: string[] = [];
   const dateParams: string[] = [];
+  if (!options.includeJunk) {
+    dateClauses.push("s.folder != 'junk'");
+  }
   if (options.startDate) {
     dateClauses.push("s.recorded_at >= ?");
     dateParams.push(resolveDateBoundToUtc(options.startDate, "start", tz));

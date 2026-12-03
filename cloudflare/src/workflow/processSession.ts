@@ -415,24 +415,60 @@ export async function runSessionPipeline(
       );
       for (const l of inferredLangs) detectedLanguages.add(l);
 
+      // Strip bracketed sound tags ([打字声], [music], (laughter)) and punctuation to detect empty/noise-only clips
+      const meaningfulSpeechText = utterances
+        .map((u) =>
+          u.text
+            .replace(/\[[^\]]*\]|\([^)]*\)|（[^）]*）|【[^】]*】/g, "")
+            .replace(/[\s.,!?;:'"~`\-_—…，。！？；：、（）【】《》“”‘’]+/g, "")
+        )
+        .join("");
+
       const llm = overrides.llmProvider ?? createLlmProvider(env);
-      const summary = await llm.summarize({
-        transcriptLines: utterances.map((u) => ({
-          startMs: u.start_ms,
-          speakerId: u.speaker_id,
-          speakerLabel: u.speaker_label,
-          text: u.text,
-          chunkSeq: u.chunk_seq,
-        })),
-        template: context.template,
-        consentMode: context.session.consent_mode,
-        recordedAt: context.session.recorded_at,
-        timeZone: getConfiguredTimezone(env.DEFAULT_TIMEZONE),
-        existingSpeakers: speakersRes.results.map((s) => ({
-          speakerId: s.speaker_id,
-          displayName: s.display_name,
-        })),
-      });
+      const summary =
+        utterances.length === 0 || meaningfulSpeechText.length === 0
+          ? {
+              title: "Accidental / Silent Recording",
+              languageTags: Array.from(detectedLanguages),
+              overview:
+                "No intelligible speech was detected in this recording.",
+              keyPoints: [],
+              detailedNotes: "",
+              decisions: [],
+              actionItems: [],
+              speakerReconciliation: {},
+              inferredSpeakers: {},
+              isJunk: true,
+              junkReason: "No intelligible speech / accidental recording",
+              model: "heuristic",
+            }
+          : await llm.summarize({
+              transcriptLines: utterances.map((u) => ({
+                startMs: u.start_ms,
+                speakerId: u.speaker_id,
+                speakerLabel: u.speaker_label,
+                text: u.text,
+                chunkSeq: u.chunk_seq,
+              })),
+              template: context.template,
+              consentMode: context.session.consent_mode,
+              recordedAt: context.session.recorded_at,
+              timeZone: getConfiguredTimezone(env.DEFAULT_TIMEZONE),
+              existingSpeakers: speakersRes.results.map((s) => ({
+                speakerId: s.speaker_id,
+                displayName: s.display_name,
+              })),
+            });
+
+      const autoJunk =
+        summary.isJunk === true ||
+        (meaningfulSpeechText.length < 4 && summary.actionItems.length === 0);
+      const autoJunkReason = autoJunk
+        ? summary.junkReason ||
+          (meaningfulSpeechText.length < 4
+            ? "No intelligible speech / accidental recording"
+            : "Low-value or accidental recording")
+        : null;
 
       for (const l of summary.languageTags) detectedLanguages.add(l);
 
@@ -556,19 +592,39 @@ export async function runSessionPipeline(
         context.chunks.reduce((acc, c) => acc + c.duration_ms, 0) ||
         utterances.reduce((max, u) => Math.max(max, u.end_ms), 0);
 
-      await env.DB.prepare(
-        `UPDATE sessions
-         SET title = ?, language_tags = ?, duration_ms = ?, updated_at = ?
-         WHERE id = ?`
-      )
-        .bind(
-          summary.title,
-          JSON.stringify(Array.from(detectedLanguages)),
-          totalDurationMs,
-          now,
-          sessionId
+      // Respect manual user folder overrides (folder_locked = 1); otherwise apply auto-classification
+      if (context.session.folder_locked === 1) {
+        await env.DB.prepare(
+          `UPDATE sessions
+           SET title = ?, language_tags = ?, duration_ms = ?, updated_at = ?
+           WHERE id = ?`
         )
-        .run();
+          .bind(
+            summary.title,
+            JSON.stringify(Array.from(detectedLanguages)),
+            totalDurationMs,
+            now,
+            sessionId
+          )
+          .run();
+      } else {
+        await env.DB.prepare(
+          `UPDATE sessions
+           SET title = ?, language_tags = ?, duration_ms = ?,
+               folder = ?, junk_reason = ?, updated_at = ?
+           WHERE id = ?`
+        )
+          .bind(
+            summary.title,
+            JSON.stringify(Array.from(detectedLanguages)),
+            totalDurationMs,
+            autoJunk ? "junk" : "inbox",
+            autoJunkReason,
+            now,
+            sessionId
+          )
+          .run();
+      }
 
       return {
         utteranceCount: utterances.length,

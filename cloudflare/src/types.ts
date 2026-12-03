@@ -9,6 +9,7 @@ export type SessionStatus =
 
 export type ConsentMode = "conversation" | "solo";
 export type SessionSource = "watch" | "import";
+export type SessionFolder = "inbox" | "junk";
 export type ActionItemStatus = "open" | "done" | "dismissed";
 
 export interface SessionWorkflowParams {
@@ -63,6 +64,9 @@ export interface SessionRow {
   duration_ms: number;
   total_chunks: number | null;
   audio_deleted: number;
+  folder: SessionFolder;
+  junk_reason: string | null;
+  folder_locked: number;
   error_message: string | null;
   workflow_instance_id: string | null;
   recorded_at: string;
@@ -176,6 +180,8 @@ export interface SummaryResult {
   speakerReconciliation?: Record<string, string>;
   inferredSpeakers?: Record<string, string>;
   detailedNotes?: string;
+  isJunk?: boolean;
+  junkReason?: string | null;
   model: string;
 }
 

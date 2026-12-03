@@ -130,6 +130,10 @@ export function buildSummarizationPrompt(input: SummarizationInput): {
     "- EXCLUDE NOISE: Skip small talk, verbal fillers ('嗯嗯', '那个', 'you know'), audio tags (`[打字声]`, `[清喉咙]`), and tangents that led nowhere.",
     "- SPEAKER ATTRIBUTION (`inferredSpeakers`): If a speaker's real name is clearly stated or addressed in the transcript (e.g., someone asks '徐思涵是吗？' and speaker_0 confirms), map that canonical speaker ID (after chunk reconciliation, e.g. `speaker_0`) to their clean name in `inferredSpeakers` (e.g., `{\"speaker_0\": \"徐思涵 (Sihan Xu)\"}`). Only include speakers you are confident about; never guess.",
     "- DECISIONS: Include ONLY explicit conclusions or agreements actually reached (with brief context/alternatives if relevant). Return [] if the conversation was exploratory without firm decisions.",
+    "- JUNK / ACCIDENTAL RECORDING CLASSIFICATION (`isJunk`, `junkReason`):",
+    "  * Set `isJunk: true` ONLY when the recording is clearly accidental, unintelligible, or has no meaningful content worth keeping in memory — e.g. pocket/butt-dial noise, background TV/music without an intentional conversation, mic tests ('testing 1 2 3', '喂喂'), pure silence/coughing/rustling, or fleeting trivial logistical chatter with zero substantive topic, idea, story, decision, or reminder (e.g. 'pass the water', 'ok bye').",
+    "  * Set `isJunk: false` for ANY genuine conversation, technical/work/personal discussion, casual catch-up with real topics, or intentional voice memo — even if brief. When in doubt, set `isJunk: false`.",
+    "  * When `isJunk: true`, set `junkReason` to a concise 4-10 word explanation (e.g. 'Accidental pocket recording / background noise', '简短试音，无实质内容'); otherwise null.",
     "- ACTION ITEMS:",
     "  * Only concrete commitments or explicit follow-ups (skip hypotheticals).",
     "  * Resolve `assignee` to a real person's name whenever inferable (or 'Me' if solo mode / first-person commitment). Avoid raw IDs like 'speaker_1' when a name or role can be used cleanly.",
@@ -163,6 +167,8 @@ export function buildSummarizationPrompt(input: SummarizationInput): {
       inferredSpeakers: {
         speaker_0: "Confident real name if explicitly mentioned",
       },
+      isJunk: false,
+      junkReason: "Short reason only if isJunk is true, else null",
     }),
     "If there are multiple chunks and a speaker ID in a later chunk clearly continues a speaker from chunk 0, include that mapping in speakerReconciliation; otherwise return {}.",
   ].join("\n");
@@ -237,6 +243,13 @@ function parseLlmJson(rawText: string, fallbackModel: string): SummaryResult {
       : [],
     speakerReconciliation: sanitizeStringRecord(parsed.speakerReconciliation),
     inferredSpeakers: sanitizeStringRecord(parsed.inferredSpeakers),
+    isJunk: parsed.isJunk === true,
+    junkReason:
+      parsed.isJunk === true &&
+      typeof parsed.junkReason === "string" &&
+      parsed.junkReason.trim()
+        ? parsed.junkReason.trim()
+        : null,
     model: fallbackModel,
   };
 }

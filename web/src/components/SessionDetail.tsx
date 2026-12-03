@@ -293,6 +293,20 @@ export const SessionDetail: React.FC<Props> = ({
     }
   };
 
+  const handleToggleFolder = async () => {
+    if (!data) return;
+    const nextFolder = data.session.folder === "junk" ? "inbox" : "junk";
+    setBusyMsg(
+      nextFolder === "junk" ? "Moving to Junk..." : "Restoring to Inbox..."
+    );
+    try {
+      await api.updateSession(sessionId, { folder: nextFolder });
+      await load();
+    } finally {
+      setBusyMsg(null);
+    }
+  };
+
   const handleDeleteSession = async () => {
     if (
       !window.confirm(
@@ -326,6 +340,9 @@ export const SessionDetail: React.FC<Props> = ({
           ← Library
         </button>
         <div className="row">
+          <button className="btn btn-sm" onClick={handleToggleFolder}>
+            {session.folder === "junk" ? "Restore to Inbox" : "Move to Junk"}
+          </button>
           <a
             className="btn btn-sm"
             href={`/api/sessions/${encodeURIComponent(sessionId)}/export.md`}
@@ -345,6 +362,31 @@ export const SessionDetail: React.FC<Props> = ({
       </div>
 
       <div className="card">
+        {session.folder === "junk" && (
+          <div
+            className="row"
+            style={{
+              justifyContent: "space-between",
+              alignItems: "center",
+              marginBottom: 12,
+              padding: "8px 12px",
+              borderRadius: 10,
+              background: "rgba(245, 158, 11, 0.12)",
+              border: "1px solid rgba(245, 158, 11, 0.35)",
+              color: "#fcd34d",
+              fontSize: "0.85rem",
+            }}
+          >
+            <span>
+              Filed in Junk
+              {session.junkReason ? ` — ${session.junkReason}` : ""} (hidden
+              from Inbox, Search, and Daily Digest)
+            </span>
+            <button className="btn btn-sm" onClick={handleToggleFolder}>
+              Restore to Inbox
+            </button>
+          </div>
+        )}
         <div className="session-card-head">
           <h2 style={{ margin: 0, fontSize: "1.25rem" }}>{session.title}</h2>
           <span className={`badge badge-${session.status}`}>{session.status}</span>

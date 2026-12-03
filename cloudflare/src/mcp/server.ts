@@ -62,6 +62,10 @@ export function createMemoryMcpServer(env: Env): McpServer {
         .enum(["ready", "processing", "error"])
         .optional()
         .describe("Optional status filter (e.g. 'ready' for finished sessions)"),
+      folder: z
+        .enum(["inbox", "junk", "all"])
+        .optional()
+        .describe("Folder filter (default 'inbox' — excludes junk/accidental recordings)"),
       limit: z
         .number()
         .int()
@@ -70,9 +74,14 @@ export function createMemoryMcpServer(env: Env): McpServer {
         .optional()
         .describe("Max sessions to return (default 20)"),
     },
-    async ({ start_date, end_date, since, status, limit }) => {
+    async ({ start_date, end_date, since, status, folder, limit }) => {
+      const targetFolder = folder ?? "inbox";
       const clauses: string[] = [];
       const params: unknown[] = [];
+      if (targetFolder !== "all") {
+        clauses.push("folder = ?");
+        params.push(targetFolder);
+      }
       if (start_date) {
         clauses.push("recorded_at >= ?");
         params.push(resolveDateBoundToUtc(start_date, "start", tz));
@@ -95,7 +104,7 @@ export function createMemoryMcpServer(env: Env): McpServer {
       const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
       const orderBy = since ? "updated_at ASC" : "recorded_at DESC";
       const rows = await env.DB.prepare(
-        `SELECT id, title, status, consent_mode, template, language_tags, duration_ms, recorded_at, updated_at
+        `SELECT id, title, status, consent_mode, template, language_tags, duration_ms, folder, junk_reason, recorded_at, updated_at
          FROM sessions ${where}
          ORDER BY ${orderBy}
          LIMIT ?`
@@ -111,6 +120,8 @@ export function createMemoryMcpServer(env: Env): McpServer {
             | "template"
             | "language_tags"
             | "duration_ms"
+            | "folder"
+            | "junk_reason"
             | "recorded_at"
             | "updated_at"
           >
@@ -124,6 +135,8 @@ export function createMemoryMcpServer(env: Env): McpServer {
         updated_at: r.updated_at,
         duration: formatTimestamp(r.duration_ms),
         status: r.status,
+        folder: r.folder || "inbox",
+        junk_reason: r.junk_reason ?? undefined,
         mode: r.consent_mode,
         template: r.template,
         languages: safeJsonParse<string[]>(r.language_tags, []),
@@ -193,6 +206,8 @@ export function createMemoryMcpServer(env: Env): McpServer {
         recorded_at: session.recorded_at,
         duration: formatTimestamp(session.duration_ms),
         status: session.status,
+        folder: session.folder || "inbox",
+        junk_reason: session.junk_reason ?? null,
         languages: safeJsonParse<string[]>(session.language_tags, []),
         summary: summary
           ? {
@@ -332,13 +347,18 @@ export function createMemoryMcpServer(env: Env): McpServer {
         .max(25)
         .optional()
         .describe("Number of hits to return (default 8)"),
+      include_junk: z
+        .boolean()
+        .optional()
+        .describe("Include sessions filed in the junk folder (default false)"),
     },
-    async ({ query, start_date, end_date, top_k }) => {
+    async ({ query, start_date, end_date, top_k, include_junk }) => {
       const hits = await hybridSearch(env, {
         query,
         startDate: start_date,
         endDate: end_date,
         topK: top_k ?? 8,
+        includeJunk: include_junk === true,
       });
 
       const formatted = hits.map((h) => ({
@@ -379,7 +399,7 @@ export function createMemoryMcpServer(env: Env): McpServer {
         .describe("Only items from sessions recorded on/after YYYY-MM-DD"),
     },
     async ({ status, start_date }) => {
-      const clauses: string[] = [];
+      const clauses: string[] = ["s.folder != 'junk'"];
       const params: unknown[] = [];
       if (status) {
         clauses.push("ai.status = ?");
@@ -484,13 +504,13 @@ export function createMemoryMcpServer(env: Env): McpServer {
     async ({ date }) => {
       const { startIso, endIso } = getLocalDayUtcBounds(date, tz);
 
-      const [sessions, actionItems] = await Promise.all([
+      const [sessions, actionItems, junkRow] = await Promise.all([
         env.DB.prepare(
           `SELECT s.id, s.title, s.status, s.consent_mode, s.recorded_at, s.duration_ms,
                   sum.overview, sum.key_points, sum.decisions
            FROM sessions s
            LEFT JOIN summaries sum ON sum.session_id = s.id
-           WHERE s.recorded_at >= ? AND s.recorded_at <= ?
+           WHERE s.recorded_at >= ? AND s.recorded_at <= ? AND s.folder != 'junk'
            ORDER BY s.recorded_at ASC`
         )
           .bind(startIso, endIso)
@@ -510,7 +530,7 @@ export function createMemoryMcpServer(env: Env): McpServer {
                   ai.source_start_ms, s.title AS session_title
            FROM action_items ai
            JOIN sessions s ON s.id = ai.session_id
-           WHERE s.recorded_at >= ? AND s.recorded_at <= ?
+           WHERE s.recorded_at >= ? AND s.recorded_at <= ? AND s.folder != 'junk'
            ORDER BY s.recorded_at ASC, ai.created_at ASC`
         )
           .bind(startIso, endIso)
@@ -524,6 +544,12 @@ export function createMemoryMcpServer(env: Env): McpServer {
             source_start_ms: number | null;
             session_title: string;
           }>(),
+        env.DB.prepare(
+          `SELECT COUNT(*) AS cnt FROM sessions
+           WHERE recorded_at >= ? AND recorded_at <= ? AND folder = 'junk'`
+        )
+          .bind(startIso, endIso)
+          .first<{ cnt: number }>(),
       ]);
 
       return {
@@ -536,6 +562,7 @@ export function createMemoryMcpServer(env: Env): McpServer {
                 timezone: tz,
                 source: "live_rollup",
                 session_count: sessions.results.length,
+                skipped_junk_count: junkRow?.cnt ?? 0,
                 sessions: sessions.results.map((s) => ({
                   session_id: s.id,
                   title: s.title,
@@ -591,13 +618,13 @@ export function createMemoryMcpServer(env: Env): McpServer {
           `SELECT sp.display_name AS name, s.id AS session_id, s.recorded_at
            FROM speakers sp
            JOIN sessions s ON s.id = sp.session_id
-           WHERE s.status = 'ready'`
+           WHERE s.status = 'ready' AND s.folder != 'junk'`
         ).all<{ name: string; session_id: string; recorded_at: string }>(),
         env.DB.prepare(
           `SELECT ai.assignee AS name, ai.status, s.id AS session_id, s.recorded_at
            FROM action_items ai
            JOIN sessions s ON s.id = ai.session_id
-           WHERE ai.assignee IS NOT NULL AND TRIM(ai.assignee) != ''`
+           WHERE s.folder != 'junk' AND ai.assignee IS NOT NULL AND TRIM(ai.assignee) != ''`
         ).all<{
           name: string;
           status: string;
@@ -698,7 +725,8 @@ export function createMemoryMcpServer(env: Env): McpServer {
            LEFT JOIN summaries sum ON sum.session_id = s.id
            LEFT JOIN speakers sp ON sp.session_id = s.id
            LEFT JOIN action_items ai ON ai.session_id = s.id
-           WHERE (LOWER(sp.display_name) LIKE ? OR LOWER(ai.assignee) LIKE ?)
+           WHERE s.folder != 'junk'
+             AND (LOWER(sp.display_name) LIKE ? OR LOWER(ai.assignee) LIKE ?)
            ORDER BY s.recorded_at DESC
            LIMIT ?`
         )
@@ -715,7 +743,7 @@ export function createMemoryMcpServer(env: Env): McpServer {
                   s.title AS session_title, s.recorded_at
            FROM action_items ai
            JOIN sessions s ON s.id = ai.session_id
-           WHERE LOWER(COALESCE(ai.assignee, '')) LIKE ?
+           WHERE s.folder != 'junk' AND LOWER(COALESCE(ai.assignee, '')) LIKE ?
            ORDER BY ai.status ASC, ai.created_at DESC
            LIMIT 30`
         )
@@ -736,7 +764,7 @@ export function createMemoryMcpServer(env: Env): McpServer {
                   s.title AS session_title, s.recorded_at
            FROM utterances u
            JOIN sessions s ON s.id = u.session_id
-           WHERE LOWER(u.speaker_label) LIKE ?
+           WHERE s.folder != 'junk' AND LOWER(u.speaker_label) LIKE ?
            ORDER BY s.recorded_at DESC, u.start_ms ASC
            LIMIT 12`
         )
@@ -791,6 +819,54 @@ export function createMemoryMcpServer(env: Env): McpServer {
               null,
               2
             ),
+          },
+        ],
+      };
+    }
+  );
+
+  server.tool(
+    "set_session_folder",
+    "Move a session to the 'junk' folder (accidental/low-value recording) or restore it back to 'inbox'. Locks the folder so re-summarization will not override it.",
+    {
+      session_id: z.string().min(1).describe("Session UUID"),
+      folder: z.enum(["inbox", "junk"]).describe("Target folder"),
+      reason: z
+        .string()
+        .max(200)
+        .optional()
+        .describe("Optional short reason when filing to junk"),
+    },
+    async ({ session_id, folder, reason }) => {
+      const junkReason =
+        folder === "junk"
+          ? reason?.trim() || "Moved to junk"
+          : null;
+      const res = await env.DB.prepare(
+        `UPDATE sessions
+         SET folder = ?, folder_locked = 1, junk_reason = ?, updated_at = ?
+         WHERE id = ?`
+      )
+        .bind(folder, junkReason, new Date().toISOString(), session_id)
+        .run();
+
+      if ((res.meta.changes ?? 0) === 0) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: `Session not found: ${session_id}` }],
+        };
+      }
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              ok: true,
+              session_id,
+              folder,
+              junk_reason: junkReason,
+            }),
           },
         ],
       };
